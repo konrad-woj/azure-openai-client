@@ -18,8 +18,7 @@ class ContentFilterError(Exception):
     """Raised when Azure content filter blocks a structured output response.
 
     Carries the raw content_filter_results from the API choice so callers can
-    format the error message themselves (e.g. via
-    create_error_message_from_content_filter_result_dict).
+    inspect the details and format an error message themselves.
     """
 
     def __init__(self, content_filter_results: Any):
@@ -48,6 +47,4 @@ class MalformedResponseError(Exception):
 
     def __init__(self, response: Any):
         self.response = response
-        super().__init__(
-            f"Unexpected API response type {type(response).__name__!r} — expected ChatCompletion. Value: {response!r}"
-        )
+        super().__init__(f"Unexpected API response type {type(response).__name__!r} — expected ChatCompletion.")

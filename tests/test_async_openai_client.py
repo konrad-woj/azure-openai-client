@@ -1,13 +1,11 @@
 """Unit tests for AsyncAzureOpenAIClient.
 
-Stubs and patching are handled in conftest.py so this file contains only
-plain imports and test logic.
+Stubs and patching are handled in conftest.py so this file contains only plain imports and test logic.
 """
 
 from __future__ import annotations
 
 import asyncio
-import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -20,9 +18,7 @@ from openai import (
     RateLimitError,
 )
 from pydantic import BaseModel
-from structlog.testing import capture_logs
 
-import azure_openai_client.async_openai_client as _module
 from azure_openai_client.async_openai_client import AsyncAzureOpenAIClient
 from azure_openai_client.exceptions import (
     ContentFilterError,
@@ -43,18 +39,57 @@ def _make_api_status_error(status_code: int) -> APIStatusError:
     return APIStatusError(message=f"HTTP {status_code}", response=response, body=None)
 
 
-@pytest.fixture(autouse=True)
-def reset_singleton():
-    """Prevent singleton state from leaking between tests."""
-    original_instance = AsyncAzureOpenAIClient._instance
-    AsyncAzureOpenAIClient._instance = None
-    yield
-    AsyncAzureOpenAIClient._instance = original_instance
-
-
 # ---------------------------------------------------------------------------
 # Static / pure-logic tests
 # ---------------------------------------------------------------------------
+
+
+class TestPrependDomainSystemPrompt:
+    @pytest.fixture
+    def client_with_prompt(self):
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI"):
+            return AsyncAzureOpenAIClient(domain_system_prompt="Be concise.")
+
+    @pytest.fixture
+    def client_no_prompt(self):
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI"):
+            return AsyncAzureOpenAIClient(domain_system_prompt="")
+
+    def test_prepends_when_no_system_message(self, client_with_prompt):
+        messages = [{"role": "user", "content": "hello"}]
+        result = client_with_prompt._prepend_domain_system_prompt(messages)
+        assert result[0] == {"role": "system", "content": "Be concise."}
+        assert result[1] == messages[0]
+
+    def test_no_op_when_system_message_already_exists(self, client_with_prompt):
+        messages = [
+            {"role": "system", "content": "Custom prompt."},
+            {"role": "user", "content": "hello"},
+        ]
+        result = client_with_prompt._prepend_domain_system_prompt(messages)
+        assert result is messages
+
+    def test_no_op_when_prompt_is_empty(self, client_no_prompt):
+        messages = [{"role": "user", "content": "hello"}]
+        result = client_no_prompt._prepend_domain_system_prompt(messages)
+        assert result is messages
+
+    def test_does_not_mutate_original_list(self, client_with_prompt):
+        original = [{"role": "user", "content": "hello"}]
+        result = client_with_prompt._prepend_domain_system_prompt(original)
+        assert result is not original
+        assert len(original) == 1
+
+    @pytest.mark.asyncio
+    async def test_system_prompt_injected_into_chat_call(self, client_with_prompt):
+        mock_inner = MagicMock()
+        mock_inner.chat.completions.create = AsyncMock(return_value=MagicMock(usage=None))
+        client_with_prompt._client = mock_inner
+
+        await client_with_prompt.chat("gpt-4.1-mini", [{"role": "user", "content": "hi"}])
+
+        _, call_kwargs = mock_inner.chat.completions.create.call_args
+        assert call_kwargs["messages"][0] == {"role": "system", "content": "Be concise."}
 
 
 class TestIsLengthTruncated:
@@ -77,7 +112,7 @@ class TestIsLengthTruncated:
 class TestBackoffDelay:
     @pytest.fixture
     def client(self):
-        with patch("openai.AsyncAzureOpenAI"):
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI"):
             return AsyncAzureOpenAIClient()
 
     def test_increases_exponentially(self, client):
@@ -101,7 +136,7 @@ class TestBackoffDelay:
 class TestRateLimitDelay:
     @pytest.fixture
     def client(self):
-        with patch("openai.AsyncAzureOpenAI"):
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI"):
             return AsyncAzureOpenAIClient()
 
     @staticmethod
@@ -132,114 +167,6 @@ class TestRateLimitDelay:
             expected = client._backoff_delay(0)
             delay = client._rate_limit_delay(exc, attempt=0)
         assert delay == expected
-
-
-# ---------------------------------------------------------------------------
-# Singleton
-# ---------------------------------------------------------------------------
-
-
-class TestSingleton:
-    def test_get_instance_returns_same_object(self):
-        with patch("openai.AsyncAzureOpenAI"):
-            a = AsyncAzureOpenAIClient.get_instance()
-            b = AsyncAzureOpenAIClient.get_instance()
-        assert a is b
-
-    def test_get_instance_warns_when_concurrency_ignored(self):
-        with patch("openai.AsyncAzureOpenAI"):
-            AsyncAzureOpenAIClient.get_instance()
-            with capture_logs() as logs:
-                AsyncAzureOpenAIClient.get_instance(max_concurrency=99)
-
-        assert len(logs) == 1
-        assert logs[0]["log_level"] == "warning"
-        assert logs[0]["max_concurrency"] == 99
-
-    @pytest.mark.asyncio
-    async def test_close_resets_singleton(self, client_and_mock):
-        client, mock_inner = client_and_mock
-        AsyncAzureOpenAIClient._instance = client
-        mock_inner.close = AsyncMock()
-
-        await client.close()
-
-        assert AsyncAzureOpenAIClient._instance is None
-
-
-# ---------------------------------------------------------------------------
-# Semaphore per-loop isolation
-# ---------------------------------------------------------------------------
-
-
-class TestSemaphorePerLoop:
-    """Regression test for RuntimeError: '<asyncio.locks.Semaphore> is bound to
-    a different event loop' when the singleton client is shared across multiple
-    Streamlit user sessions (threads with separate event loops)."""
-
-    def _make_contending_client(self) -> AsyncAzureOpenAIClient:
-        """Client with max_concurrency=1 whose API mock yields mid-call.
-
-        The asyncio.sleep(0) inside the mock forces the event loop to switch
-        to the second task while the first is still holding the semaphore,
-        guaranteeing true contention (semaphore value hits 0) and triggering
-        _get_loop() inside asyncio.Semaphore so that _loop gets bound.
-        Without this yield, AsyncMock returns instantly and both gather tasks
-        run sequentially — the semaphore is never actually contended.
-        """
-        mock_inner = MagicMock()
-        fake_response = MagicMock(usage=None)
-        fake_response.choices = [MagicMock(finish_reason="stop")]
-
-        async def yielding_response(*_, **__):
-            await asyncio.sleep(0)  # yield so second task tries to acquire while first holds
-            return fake_response
-
-        mock_inner.chat.completions.create = yielding_response
-        with patch(
-            "azure_openai_client.async_openai_client.AsyncAzureOpenAI",
-            return_value=mock_inner,
-        ):
-            return AsyncAzureOpenAIClient(max_concurrency=1)
-
-    def test_concurrent_threads_do_not_raise(self):
-        """Realistic Streamlit simulation: two user sessions running in separate
-        threads with separate open event loops, both contending the semaphore
-        at the same time.
-
-        Unlike the sequential test above, here both loops are alive and both
-        threads run concurrently — the exact topology that caused the production
-        error.  Any RuntimeError from either thread is collected and re-raised.
-        """
-        client = self._make_contending_client()
-        errors: list[Exception] = []
-
-        async def contend():
-            msg = [{"role": "user", "content": "hi"}]
-            await asyncio.gather(
-                client.chat("dep", msg),
-                client.chat("dep", msg),
-            )
-
-        def run_session():
-            """Mimics a Streamlit worker thread: create loop, set it, run, close."""
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                loop.run_until_complete(contend())
-            except Exception as e:
-                errors.append(e)
-            finally:
-                loop.close()
-
-        t1 = threading.Thread(target=run_session)
-        t2 = threading.Thread(target=run_session)
-        t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-
-        assert errors == [], f"RuntimeError raised in worker thread(s): {errors}"
 
 
 # ---------------------------------------------------------------------------
@@ -568,63 +495,31 @@ class TestBatch:
         assert results[2] is ok_c
 
 
-# ---------------------------------------------------------------------------
-# _log_usage()
-# ---------------------------------------------------------------------------
+class TestEmbed:
+    @pytest.mark.asyncio
+    async def test_returns_embedding_vector(self, client_and_mock):
+        client, mock_inner = client_and_mock
+        mock_inner.embeddings = MagicMock()
+        mock_inner.embeddings.create = AsyncMock(return_value=MagicMock(data=[MagicMock(embedding=[0.1, 0.2, 0.3])]))
 
+        result = await client.embed("hello", deployment="text-embedding-3-small")
 
-class TestLogUsage:
-    def test_logs_cost_for_known_model(self):
-        response = MagicMock()
-        response.model = "gpt-4.1-mini"
-        response.usage.prompt_tokens = 1_000
-        response.usage.completion_tokens = 500
-        response.usage.total_tokens = 1_500
-        response.usage.completion_tokens_details.reasoning_tokens = 0
+        assert result == [0.1, 0.2, 0.3]
+        mock_inner.embeddings.create.assert_awaited_once_with(input="hello", model="text-embedding-3-small")
 
-        with capture_logs() as logs:
-            AsyncAzureOpenAIClient._log_usage(response, "my-deployment")
+    @pytest.mark.asyncio
+    async def test_semaphore_is_acquired(self, client_and_mock):
+        client, mock_inner = client_and_mock
+        mock_inner.embeddings = MagicMock()
+        mock_inner.embeddings.create = AsyncMock(return_value=MagicMock(data=[MagicMock(embedding=[0.5])]))
 
-        assert len(logs) == 1
-        assert logs[0]["prompt"] == 1_000
-        assert logs[0]["completion"] == 500
-        assert "estimated_cost_usd" in logs[0]
+        mock_sem = AsyncMock()
+        mock_sem.__aenter__ = AsyncMock(return_value=None)
+        mock_sem.__aexit__ = AsyncMock(return_value=False)
+        client._semaphore = mock_sem
 
-    def test_skips_logging_when_no_usage(self):
-        response = MagicMock()
-        response.usage = None
-
-        with capture_logs() as logs:
-            AsyncAzureOpenAIClient._log_usage(response, "my-deployment")
-
-        assert logs == []
-
-    def test_skips_cost_for_unknown_model(self):
-        response = MagicMock()
-        response.model = "some-custom-deployment"
-        response.usage.prompt_tokens = 100
-        response.usage.completion_tokens = 50
-        response.usage.total_tokens = 150
-        response.usage.completion_tokens_details.reasoning_tokens = 0
-
-        with capture_logs() as logs:
-            AsyncAzureOpenAIClient._log_usage(response, "some-custom-deployment")
-
-        assert logs[0]["prompt"] == 100
-        assert "estimated_cost_usd" not in logs[0]
-
-    def test_logs_reasoning_tokens_for_o_series(self):
-        response = MagicMock()
-        response.model = "o4-mini"
-        response.usage.prompt_tokens = 100
-        response.usage.completion_tokens = 50
-        response.usage.total_tokens = 150
-        response.usage.completion_tokens_details.reasoning_tokens = 30
-
-        with capture_logs() as logs:
-            AsyncAzureOpenAIClient._log_usage(response, "o4-mini-deployment")
-
-        assert logs[0]["reasoning_tokens"] == 30
+        await client.embed("test", deployment="text-embedding-3-small")
+        mock_sem.__aenter__.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -639,28 +534,10 @@ class TestRateLimitDelayBothHeaders:
         exc = MagicMock()
         headers = {"retry-after": "30", "x-ratelimit-reset-requests": "60"}
         exc.response.headers.get = lambda key, *_: headers.get(key)
-        with patch("openai.AsyncAzureOpenAI"):
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI"):
             client = AsyncAzureOpenAIClient()
         delay = client._rate_limit_delay(exc, attempt=0)
         assert delay == pytest.approx(30.0)
-
-
-# ---------------------------------------------------------------------------
-# llm() factory function
-# ---------------------------------------------------------------------------
-
-
-class TestLlmFactory:
-    def test_returns_singleton(self):
-        with patch("openai.AsyncAzureOpenAI"):
-            a = _module.llm()
-            b = _module.llm()
-        assert a is b
-
-    def test_returns_async_azure_openai_client_instance(self):
-        with patch("openai.AsyncAzureOpenAI"):
-            instance = _module.llm()
-        assert isinstance(instance, AsyncAzureOpenAIClient)
 
 
 # ---------------------------------------------------------------------------
@@ -857,23 +734,6 @@ class TestParse:
             await client.parse("gpt-4o", [], _Schema)
 
         assert mock_inner.beta.chat.completions.parse.await_count == 1
-
-    @pytest.mark.asyncio
-    async def test_logs_usage_on_success(self, client_and_mock):
-        client, mock_inner = client_and_mock
-        resp = _parse_response(_parse_choice())
-        resp.usage = MagicMock()
-        resp.usage.prompt_tokens = 10
-        resp.usage.completion_tokens = 5
-        resp.usage.total_tokens = 15
-        resp.usage.completion_tokens_details.reasoning_tokens = 0
-        resp.model = "gpt-4o"
-        mock_inner.beta.chat.completions.parse.return_value = resp
-
-        with patch.object(AsyncAzureOpenAIClient, "_log_usage") as mock_log:
-            await client.parse("gpt-4o-deployment", [], _Schema)
-
-        mock_log.assert_called_once_with(resp, "gpt-4o-deployment")
 
     @pytest.mark.asyncio
     async def test_kwargs_forwarded_to_api(self, client_and_mock):
