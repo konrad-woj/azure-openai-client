@@ -1,16 +1,15 @@
 # Async AzureOpenAI wrapper with extensive error handling for production use
 
-A production-grade async client for Azure OpenAI with automatic retries, concurrency control, structured output support, and cost tracking.
+A production-grade async client for Azure OpenAI with automatic retries, concurrency control, and structured output support.
 
 ## Features
 
 - **Automatic retries** with exponential backoff and jitter for transient failures
-- **Concurrency control** via semaphore (supports multi-threaded runtimes like Streamlit)
+- **Concurrency control** via semaphore to respect Azure quotas
 - **Structured output** — parse responses directly into Pydantic models
 - **Max tokens recovery** — retries with temperature increment when responses are truncated
 - **Batch execution** — concurrent requests with per-item exception capture
-- **Cost estimation** — logs estimated USD cost per request for known models
-- **Singleton factory** — shared client instance with `llm()`
+- **Embeddings** — generate embedding vectors
 
 ## Installation
 
@@ -36,9 +35,10 @@ Set the following environment variables before using the client:
 ### Single chat completion
 
 ```python
-from azure_openai_client import llm
+from azure_openai_client import AsyncAzureOpenAIClient
 
-result = await llm().chat(
+client = AsyncAzureOpenAIClient()
+result = await client.chat(
     deployment="gpt-4.1",
     messages=[{"role": "user", "content": "Hello!"}],
 )
@@ -49,13 +49,14 @@ print(result.choices[0].message.content)
 
 ```python
 from pydantic import BaseModel
-from azure_openai_client import llm
+from azure_openai_client import AsyncAzureOpenAIClient
 
 class Summary(BaseModel):
     title: str
     bullets: list[str]
 
-result = await llm().parse(
+client = AsyncAzureOpenAIClient()
+result = await client.parse(
     deployment="gpt-4o",
     messages=[{"role": "user", "content": "Summarize the French Revolution."}],
     response_format=Summary,
@@ -67,14 +68,15 @@ print(result.title)
 ### Batch chat completions
 
 ```python
-from azure_openai_client import llm
+from azure_openai_client import AsyncAzureOpenAIClient
 
+client = AsyncAzureOpenAIClient()
 requests = [
     {"deployment": "gpt-4o-mini", "messages": [{"role": "user", "content": f"Question {i}"}]}
     for i in range(10)
 ]
 
-results = await llm().batch(requests)
+results = await client.batch(requests)
 # Exceptions are captured in-place; order is preserved
 for r in results:
     if isinstance(r, BaseException):
@@ -86,9 +88,15 @@ for r in results:
 ### Batch structured output
 
 ```python
-from azure_openai_client import llm
+from pydantic import BaseModel
+from azure_openai_client import AsyncAzureOpenAIClient
 
-results = await llm().batch_parse(
+class Summary(BaseModel):
+    title: str
+    bullets: list[str]
+
+client = AsyncAzureOpenAIClient()
+results = await client.batch_parse(
     [{"deployment": "gpt-4.1", "messages": [...]} for _ in range(5)],
     response_format=Summary,
 )
@@ -97,12 +105,17 @@ results = await llm().batch_parse(
 ### Embeddings
 
 ```python
-vector = await llm().embed(text="some text", deployment="text-embedding-3-large")
+from azure_openai_client import AsyncAzureOpenAIClient
+
+client = AsyncAzureOpenAIClient()
+vector = await client.embed(text="some text", deployment="text-embedding-3-large")
 ```
 
-### Context manager
+### Context manager (recommended for services)
 
 ```python
+from azure_openai_client import AsyncAzureOpenAIClient
+
 async with AsyncAzureOpenAIClient() as client:
     result = await client.chat(deployment="gpt-4o", messages=[...])
 ```
@@ -121,6 +134,7 @@ client = AsyncAzureOpenAIClient(
     max_tokens_retries=2,      # retries when response is truncated (default: 2)
     temperature_increment=0.1, # temperature bump per truncation retry (default: 0.1)
     max_temperature=1.2,       # temperature ceiling (default: 1.2)
+    domain_system_prompt=None, # override DOMAIN_SYSTEM_PROMPT env var (default: None)
 )
 ```
 
@@ -135,7 +149,7 @@ from azure_openai_client.exceptions import (
 )
 
 try:
-    result = await llm().chat(deployment="gpt-4o", messages=[...])
+    result = await client.chat(deployment="gpt-4o", messages=[...])
 except ContentFilterError as e:
     print("Blocked by content filter:", e.content_filter_results)
 except MaxTokensExceededError as e:
@@ -151,7 +165,7 @@ except MalformedResponseError as e:
 | Error type              | Retried                             |
 |-------------------------|-------------------------------------|
 | `AuthenticationError`   | No                                  |
-| `BadRequestError` (4xx) | No                                  |
+| `BadRequestError` (4xx) | No (unless auto-fixable params)     |
 | `CancelledError`        | No                                  |
 | `APIConnectionError`    | Yes                                 |
 | `APITimeoutError`       | Yes                                 |
@@ -159,21 +173,7 @@ except MalformedResponseError as e:
 | `APIStatusError` 5xx    | Yes                                 |
 | Malformed HTML response | Yes                                 |
 
-## Supported models and pricing
-
-Cost estimation is logged per request for the following models:
-
-| Model          | Input (per 1M tokens) | Output (per 1M tokens) |
-|----------------|-----------------------|------------------------|
-| `gpt-4o`       | $2.50                 | $10.00                 |
-| `gpt-4o-mini`  | $0.15                 | $0.60                  |
-| `gpt-4.1`      | $2.00                 | $8.00                  |
-| `gpt-4.1-mini` | $0.40                 | $1.60                  |
-| `gpt-4.1-nano` | $0.10                 | $0.40                  |
-| `o4-mini`      | $1.10                 | $4.40                  |
-| `gpt-5`        | $10.00                | $30.00                 |
-| `gpt-5-mini`   | $2.00                 | $8.00                  |
-| `gpt-5-nano`   | $0.50                 | $2.00                  |
+> **Note:** Some newer models (e.g. GPT-5-mini) reject `max_tokens` or explicit `temperature` values. The client detects these errors and automatically retries with the corrected parameters without consuming a retry slot.
 
 ## Development
 

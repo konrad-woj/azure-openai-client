@@ -1,12 +1,14 @@
 """Async Azure OpenAI client with rate limiting and error handling.
 
 Usage (single free-form call):
-    from azure_openai_client import llm
-    result = await llm().chat(deployment="gpt-4.1", messages=[...])
+    from azure_openai_client import AsyncAzureOpenAIClient
+    client = AsyncAzureOpenAIClient()
+    result = await client.chat(deployment="gpt-4.1", messages=[...])
 
 Usage (single structured call):
-    from azure_openai_client import llm
-    result = await llm().parse(
+    from azure_openai_client import AsyncAzureOpenAIClient
+    client = AsyncAzureOpenAIClient()
+    result = await client.parse(
         deployment="gpt-4o",
         messages=[...],
         response_format=MyPydanticModel,
@@ -14,11 +16,16 @@ Usage (single structured call):
     # result is already a MyPydanticModel instance
 
 Usage (batch structured):
-    from azure_openai_client import llm
-    results = await llm().batch_parse(
+    from azure_openai_client import AsyncAzureOpenAIClient
+    client = AsyncAzureOpenAIClient()
+    results = await client.batch_parse(
         [{"deployment": ..., "messages": [...]}, ...],
         response_format=MyPydanticModel,
     )
+
+Usage (context manager — recommended for services):
+    async with AsyncAzureOpenAIClient() as client:
+        result = await client.chat(deployment="gpt-4.1", messages=[...])
 
 Configuration (environment variables):
     AZURE_ENDPOINT         — Azure OpenAI endpoint URL (required)
@@ -60,29 +67,6 @@ T = TypeVar("T", bound=BaseModel)
 
 log = get_logger(__name__)
 
-# ---------------------------------------------------------------------------
-# Configuration read from environment variables
-# ---------------------------------------------------------------------------
-
-_AZURE_ENDPOINT: str = os.environ.get("AZURE_ENDPOINT", "")
-_OPENAI_API_KEY: str = os.environ.get("OPENAI_API_KEY", "")
-_OPENAI_API_VERSION: str = os.environ.get("OPENAI_API_VERSION", "")
-_DOMAIN_SYSTEM_PROMPT: str = os.environ.get("DOMAIN_SYSTEM_PROMPT", "")
-
-
-# TODO: Move pricing to yaml?
-_PRICE_PER_1M: dict[str, tuple[float, float]] = {
-    "gpt-4o": (2.50, 10.00),
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4.1": (2.00, 8.00),
-    "gpt-4.1-mini": (0.40, 1.60),
-    "gpt-4.1-nano": (0.10, 0.40),
-    "o4-mini": (1.10, 4.40),
-    "gpt-5": (10.00, 30.00),
-    "gpt-5-mini": (2.00, 8.00),
-    "gpt-5-nano": (0.50, 2.00),
-}
-
 
 class AsyncAzureOpenAIClient:
     """Async client for Azure OpenAI.
@@ -96,8 +80,6 @@ class AsyncAzureOpenAIClient:
 
     DEFAULT_CONCURRENCY: int = 50
 
-    _instance: AsyncAzureOpenAIClient | None = None
-
     def __init__(
         self,
         max_concurrency: int = DEFAULT_CONCURRENCY,
@@ -109,6 +91,7 @@ class AsyncAzureOpenAIClient:
         max_tokens_retries: int = 2,
         temperature_increment: float = 0.1,
         max_temperature: float = 1.2,
+        domain_system_prompt: str | None = None,
     ) -> None:
         """
         Init the client with concurrency and retry settings.
@@ -125,76 +108,53 @@ class AsyncAzureOpenAIClient:
             temperature_increment: Amount to increase temperature on each max_tokens retry to encourage
                 different token selection to fix the generation loop.
             max_temperature: Upper bound for temperature when retrying after max_tokens truncation.
+            domain_system_prompt: System prompt prepended to every request that lacks one. When omitted,
+                falls back to the DOMAIN_SYSTEM_PROMPT environment variable.
         """
-        self._max_concurrency = max_concurrency
-        self._semaphores: dict[int, asyncio.Semaphore] = {}
+        self._semaphore = asyncio.Semaphore(max_concurrency)
         self._max_retries = max_retries
         self._retry_base_delay = retry_base_delay
         self._retry_jitter = retry_jitter
         self._max_tokens_retries = max_tokens_retries
         self._temperature_increment = temperature_increment
         self._max_temperature = max_temperature
+        self._domain_system_prompt: str = (
+            domain_system_prompt if domain_system_prompt is not None else os.environ.get("DOMAIN_SYSTEM_PROMPT", "")
+        )
         self._client = AsyncAzureOpenAI(
-            azure_endpoint=_AZURE_ENDPOINT,
-            api_key=_OPENAI_API_KEY,
-            api_version=_OPENAI_API_VERSION,
+            azure_endpoint=os.environ.get("AZURE_ENDPOINT", ""),
+            api_key=os.environ.get("OPENAI_API_KEY", ""),
+            api_version=os.environ.get("OPENAI_API_VERSION", ""),
             max_retries=0,  # Retries are handled manually
             timeout=timeout,
         )
 
-    @classmethod
-    def get_instance(
-        cls,
-        max_concurrency: int = DEFAULT_CONCURRENCY,
-        *,
-        timeout: float = 300.0,
-    ) -> AsyncAzureOpenAIClient:
-        if cls._instance is None:
-            cls._instance = cls(max_concurrency, timeout=timeout)
-        else:
-            if max_concurrency != cls.DEFAULT_CONCURRENCY:
-                log.warning(
-                    "Singleton already created; max_concurrency ignored.",
-                    max_concurrency=max_concurrency,
-                )
-        return cls._instance
-
-    def _get_semaphore(self) -> asyncio.Semaphore:
-        """Return the Semaphore for the currently running event loop.
-
-        Each event loop gets its own Semaphore so that the singleton can be
-        safely shared across Streamlit user sessions, which each run in a
-        separate thread with a separate event loop.  asyncio.Semaphore in
-        Python 3.10 lazily binds to the first loop that contends it, so
-        reusing one Semaphore across loops causes RuntimeError.
-        """
-        loop_id = id(asyncio.get_running_loop())
-        if loop_id not in self._semaphores:
-            self._semaphores[loop_id] = asyncio.Semaphore(self._max_concurrency)
-        return self._semaphores[loop_id]
-
-    @staticmethod
     def _prepend_domain_system_prompt(
-        messages: list[dict[str, str]],
-    ) -> list[dict[str, str]]:
+        self,
+        messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not self._domain_system_prompt:
+            return messages
         if any(m.get("role") == "system" for m in messages):
             return messages
-        return [{"role": "system", "content": _DOMAIN_SYSTEM_PROMPT}, *list(messages)]
+        return [{"role": "system", "content": self._domain_system_prompt}, *messages]
 
     async def chat(
         self,
         deployment: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         **kwargs: Any,
     ) -> ChatCompletion:
         """Single chat completion, semaphore-guarded with automatic retry.
 
         Args:
-            deployment: Deployment name
-            messages: List of messages sent by the chat
+            deployment: Azure OpenAI deployment name.
+            messages: Conversation messages.
+            **kwargs: Additional parameters forwarded to the API
+                      (e.g. ``temperature``, ``max_completion_tokens``, ``seed``).
 
         Returns:
-            ChatCompletion response from the API
+            ChatCompletion response from the API.
 
         Raises:
             MalformedResponseError: Azure returned a non-JSON response (e.g. HTML error page).
@@ -205,14 +165,13 @@ class AsyncAzureOpenAIClient:
         current_temperature: float | None = kwargs.get("temperature")
 
         for attempt in range(self._max_tokens_retries + 1):
-            async with self._get_semaphore():
+            async with self._semaphore:
                 response = await self._with_retry(
                     self._validated_call(self._client.chat.completions.create),
                     model=deployment,
                     messages=messages,
                     **kwargs,
                 )
-            self._log_usage(response, deployment)
 
             if not self._is_length_truncated(response):
                 return response
@@ -248,7 +207,7 @@ class AsyncAzureOpenAIClient:
     async def parse(
         self,
         deployment: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         response_format: type[T],
         **kwargs: Any,
     ) -> T:
@@ -272,7 +231,7 @@ class AsyncAzureOpenAIClient:
             ValueError: Unexpected finish_reason returned by the API.
         """
         messages = self._prepend_domain_system_prompt(messages)
-        async with self._get_semaphore():
+        async with self._semaphore:
             chat = await self._with_retry(
                 self._validated_call(self._client.beta.chat.completions.parse),
                 model=deployment,
@@ -280,7 +239,6 @@ class AsyncAzureOpenAIClient:
                 response_format=response_format,
                 **kwargs,
             )
-        self._log_usage(chat, deployment)
         self._check_parse_result(chat.choices[0])
         return chat.choices[0].message.parsed
 
@@ -320,7 +278,7 @@ class AsyncAzureOpenAIClient:
         Returns:
             Embedding vector as a list of floats.
         """
-        async with self._get_semaphore():
+        async with self._semaphore:
             response = await self._with_retry(
                 self._client.embeddings.create,
                 input=text,
@@ -330,7 +288,6 @@ class AsyncAzureOpenAIClient:
 
     async def close(self) -> None:
         await self._client.close()
-        AsyncAzureOpenAIClient._instance = None
 
     async def __aenter__(self) -> AsyncAzureOpenAIClient:
         return self
@@ -338,7 +295,8 @@ class AsyncAzureOpenAIClient:
     async def __aexit__(self, *_: Any) -> None:
         await self.close()
 
-    def _validated_call(self, fn: Any) -> Any:
+    @staticmethod
+    def _validated_call(fn: Any) -> Any:
         """Wrap an API coroutine function to raise MalformedResponseError on non-ChatCompletion results.
 
         Azure Front Door can occasionally return HTTP 200 with a non-JSON body (e.g. an
@@ -392,24 +350,23 @@ class AsyncAzureOpenAIClient:
         if attempt < self._max_tokens_retries and current_temperature is not None:
             new_temp = min(current_temperature + self._temperature_increment, self._max_temperature)
             log.warning(
-                "Response truncated (finish_reason='length', max_tokens=%s, deployment=%s). "
-                "Retrying with temperature=%.2f [attempt %d/%d].",
-                max_tokens,
-                deployment,
-                new_temp,
-                attempt + 1,
-                self._max_tokens_retries,
+                "response_truncated",
+                max_tokens=max_tokens,
+                deployment=deployment,
+                new_temperature=new_temp,
+                attempt=attempt + 1,
+                max_attempts=self._max_tokens_retries,
             )
             return new_temp
 
-        temp_note = f" with temperature up to {current_temperature:.2f}" if current_temperature is not None else ""
         log.error(
-            "Response still truncated after %d attempt(s), max_tokens=%s, deployment=%s. "
-            "Consider increasing max_tokens.",
-            attempt + 1,
-            max_tokens,
-            deployment,
+            "response_still_truncated",
+            attempts=attempt + 1,
+            max_tokens=max_tokens,
+            deployment=deployment,
+            temperature=current_temperature,
         )
+        temp_note = f" with temperature up to {current_temperature:.2f}" if current_temperature is not None else ""
         raise MaxTokensExceededError(
             f"Model response truncated (finish_reason='length'): output hit the max_tokens limit "
             f"(max_tokens={max_tokens}). Still incomplete after {attempt + 1} attempt(s)"
@@ -442,17 +399,20 @@ class AsyncAzureOpenAIClient:
         if getattr(choice.message, "refusal", None):
             raise ModelRefusalError(choice.message.refusal)
 
-    async def _with_retry(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    async def _with_retry(self, fn: Any, **kwargs: Any) -> Any:
         """Call ``fn`` with automatic retry for transient API errors."""
-        for attempt in range(self._max_retries):
+        attempt = 0
+        while attempt < self._max_retries:
             try:
-                return await fn(*args, **kwargs)
+                return await fn(**kwargs)
             except asyncio.CancelledError:
                 raise
             except BadRequestError as e:
                 e_str = str(e)
                 # Some models reject legacy or unsupported parameters.  Apply all
                 # applicable fixes in one pass, then retry with a single continue.
+                # Note: continue here does NOT increment attempt, so a kwargs fix
+                # never consumes a retry slot (including on the final attempt).
                 fixed = False
                 # Some newer models (e.g. GPT-5-mini) require ``max_completion_tokens``
                 # instead of the legacy ``max_tokens``.
@@ -462,16 +422,13 @@ class AsyncAzureOpenAIClient:
                     and "max_tokens" in e_str
                     and "max_completion_tokens" in e_str
                 ):
-                    log.info("Model rejected 'max_tokens'; retrying with 'max_completion_tokens'.")
+                    log.info("model_rejected_max_tokens")
                     kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
                     fixed = True
                 # Some newer models (e.g. GPT-5-mini) only accept the default temperature
                 # and reject any explicit value.
                 if "temperature" in kwargs and "temperature" in e_str and "unsupported_value" in e_str:
-                    log.info(
-                        "Model rejected 'temperature=%s'; retrying without it.",
-                        kwargs["temperature"],
-                    )
+                    log.info("model_rejected_temperature", temperature=kwargs["temperature"])
                     del kwargs["temperature"]
                     fixed = True
                 if fixed:
@@ -484,27 +441,19 @@ class AsyncAzureOpenAIClient:
                         else None
                     )
                     raise ContentFilterError(results) from e
-                delay = self._retry_delay_or_raise(e, attempt)
-                log.warning(
-                    "Retrying in %.2fs [attempt %d/%d] after %s: %s",
-                    delay,
-                    attempt + 1,
-                    self._max_retries,
-                    type(e).__name__,
-                    e,
-                )
-                await asyncio.sleep(delay)
+                self._retry_delay_or_raise(e, attempt)  # always raises for BadRequestError
             except Exception as e:
                 delay = self._retry_delay_or_raise(e, attempt)
                 log.warning(
-                    "Retrying in %.2fs [attempt %d/%d] after %s: %s",
-                    delay,
-                    attempt + 1,
-                    self._max_retries,
-                    type(e).__name__,
-                    e,
+                    "retrying",
+                    delay=delay,
+                    attempt=attempt + 1,
+                    max_retries=self._max_retries,
+                    error_type=type(e).__name__,
+                    error=str(e),
                 )
                 await asyncio.sleep(delay)
+                attempt += 1
 
         raise RuntimeError(  # pragma: no cover
             "Unreachable: retry loop exhausted without returning or raising"
@@ -515,22 +464,18 @@ class AsyncAzureOpenAIClient:
         is_last = attempt == self._max_retries - 1
 
         if isinstance(e, (AuthenticationError, BadRequestError)):
-            log.error("Non-retryable error (%s): %s", type(e).__name__, e)
+            log.error("non_retryable_error", error_type=type(e).__name__, error=str(e))
             raise e
 
         if isinstance(e, RateLimitError):
             if is_last:
-                log.error(
-                    "Rate limit retries exhausted after %d attempts: %s",
-                    self._max_retries,
-                    e,
-                )
+                log.error("rate_limit_retries_exhausted", attempts=self._max_retries, error=str(e))
                 raise e
             return self._rate_limit_delay(e, attempt)
 
         if isinstance(e, (APIConnectionError, APITimeoutError, MalformedResponseError)):
             if is_last:
-                log.error("%s after %d attempts: %s", type(e).__name__, self._max_retries, e)
+                log.error("retries_exhausted", error_type=type(e).__name__, attempts=self._max_retries, error=str(e))
                 raise e
             return self._backoff_delay(attempt)
 
@@ -539,51 +484,16 @@ class AsyncAzureOpenAIClient:
                 if not is_last:
                     return self._backoff_delay(attempt)
                 log.error(
-                    "Retryable HTTP %d still failing after %d attempts: %s",
-                    e.status_code,
-                    self._max_retries,
-                    e,
+                    "retryable_http_error_exhausted",
+                    status_code=e.status_code,
+                    attempts=self._max_retries,
+                    error=str(e),
                 )
                 raise e
-            log.error("Non-retryable HTTP %d: %s", e.status_code, e)
+            log.error("non_retryable_http_error", status_code=e.status_code, error=str(e))
             raise e
 
         raise e  # unknown exception — propagate immediately
-
-    @staticmethod
-    def _log_usage(response: Any, deployment: str) -> None:
-        """Log token usage and estimated USD cost for a completed request."""
-        usage = getattr(response, "usage", None)
-        if usage is None:
-            return
-
-        prompt_tokens = usage.prompt_tokens or 0
-        completion_tokens = usage.completion_tokens or 0
-        total_tokens = usage.total_tokens or 0
-
-        reasoning_tokens: int = 0
-        with contextlib.suppress(AttributeError):
-            reasoning_tokens = usage.completion_tokens_details.reasoning_tokens or 0
-
-        model_name: str = getattr(response, "model", "") or deployment
-        extras: dict[str, Any] = {}
-        if reasoning_tokens:
-            extras["reasoning_tokens"] = reasoning_tokens
-        for key, (price_in, price_out) in sorted(_PRICE_PER_1M.items(), key=lambda x: -len(x[0])):
-            if key in model_name.lower():
-                cost = (prompt_tokens * price_in + completion_tokens * price_out) / 1_000_000
-                extras["estimated_cost_usd"] = f"${cost:.6f}"
-                break
-
-        log.info(
-            "usage",
-            deployment=deployment,
-            model=model_name,
-            prompt=prompt_tokens,
-            completion=completion_tokens,
-            total=total_tokens,
-            **extras,
-        )
 
     def _rate_limit_delay(self, e: RateLimitError, attempt: int) -> float:
         """Respect Retry-After header when present; fall back to exponential backoff."""
@@ -600,8 +510,3 @@ class AsyncAzureOpenAIClient:
         base = self._retry_base_delay * (2**attempt)
         jitter = base * self._retry_jitter * (2 * random.random() - 1)
         return max(0.0, base + jitter)
-
-
-def llm() -> AsyncAzureOpenAIClient:
-    """Return the shared AsyncAzureOpenAIClient singleton, creating it on first call."""
-    return AsyncAzureOpenAIClient.get_instance()
