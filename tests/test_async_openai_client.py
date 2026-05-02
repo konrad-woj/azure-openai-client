@@ -92,6 +92,23 @@ class TestPrependDomainSystemPrompt:
         assert call_kwargs["messages"][0] == {"role": "system", "content": "Be concise."}
 
 
+class TestIsContentFilterResponse:
+    def test_content_filter_finish_reason_returns_true(self):
+        r = MagicMock()
+        r.choices = [MagicMock(finish_reason="content_filter")]
+        assert AsyncAzureOpenAIClient._is_content_filter_response(r) is True
+
+    def test_stop_finish_reason_returns_false(self):
+        r = MagicMock()
+        r.choices = [MagicMock(finish_reason="stop")]
+        assert AsyncAzureOpenAIClient._is_content_filter_response(r) is False
+
+    def test_empty_choices_returns_false(self):
+        r = MagicMock()
+        r.choices = []
+        assert AsyncAzureOpenAIClient._is_content_filter_response(r) is False
+
+
 class TestIsLengthTruncated:
     def test_empty_choices_returns_false(self):
         r = MagicMock()
@@ -324,6 +341,36 @@ class TestChat:
 
         assert result is fake_response
         assert mock_inner.chat.completions.create.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_content_filter_response_raises_content_filter_error(self, client_and_mock):
+        """chat() must raise ContentFilterError when finish_reason='content_filter' in the response."""
+        client, mock_inner = client_and_mock
+        cf_results = {"sexual": {"filtered": True, "severity": "high"}}
+        response = MagicMock(usage=None)
+        response.choices = [MagicMock(finish_reason="content_filter", content_filter_results=cf_results)]
+        mock_inner.chat.completions.create.return_value = response
+
+        with pytest.raises(ContentFilterError) as exc_info:
+            await client.chat("gpt-4.1-mini", [{"role": "user", "content": "hi"}])
+
+        assert exc_info.value.content_filter_results is cf_results
+        assert mock_inner.chat.completions.create.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_content_filter_response_without_results_attribute(self, client_and_mock):
+        """content_filter_results may be absent on some Azure responses — getattr fallback must not crash."""
+        client, mock_inner = client_and_mock
+        response = MagicMock(usage=None)
+        choice = MagicMock(finish_reason="content_filter")
+        del choice.content_filter_results
+        response.choices = [choice]
+        mock_inner.chat.completions.create.return_value = response
+
+        with pytest.raises(ContentFilterError) as exc_info:
+            await client.chat("gpt-4.1-mini", [])
+
+        assert exc_info.value.content_filter_results is None
 
     @pytest.mark.asyncio
     async def test_malformed_response_retries_then_raises(self, client_and_mock):

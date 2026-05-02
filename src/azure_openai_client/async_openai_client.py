@@ -174,6 +174,10 @@ class AsyncAzureOpenAIClient:
                 )
 
             if not self._is_length_truncated(response):
+                if self._is_content_filter_response(response):
+                    results = getattr(response.choices[0], "content_filter_results", None)
+                    log.warning("content_filter_blocked", deployment=deployment)
+                    raise ContentFilterError(results)
                 return response
 
             current_temperature = self._handle_length_truncation(kwargs, current_temperature, attempt, deployment)
@@ -320,6 +324,11 @@ class AsyncAzureOpenAIClient:
         return bool(response.choices and response.choices[0].finish_reason == "length")
 
     @staticmethod
+    def _is_content_filter_response(response: ChatCompletion) -> bool:
+        """Return True when Azure blocked the response via content filter (finish_reason='content_filter')."""
+        return bool(response.choices and response.choices[0].finish_reason == "content_filter")
+
+    @staticmethod
     def _is_content_filter_error(e: BadRequestError) -> bool:
         """Return True when *e* is an Azure content-filter rejection.
 
@@ -387,6 +396,7 @@ class AsyncAzureOpenAIClient:
         """
         reason = choice.finish_reason.lower()
         if reason == "content_filter":
+            log.warning("content_filter_blocked")
             raise ContentFilterError(getattr(choice, "content_filter_results", None))
         if reason == "length":
             raise MaxTokensExceededError(
@@ -440,6 +450,7 @@ class AsyncAzureOpenAIClient:
                         if isinstance(body, dict)
                         else None
                     )
+                    log.warning("content_filter_blocked")
                     raise ContentFilterError(results) from e
                 self._retry_delay_or_raise(e, attempt)  # always raises for BadRequestError
             except Exception as e:
