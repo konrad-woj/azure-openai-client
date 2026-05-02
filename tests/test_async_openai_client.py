@@ -722,8 +722,8 @@ class TestParse:
         assert mock_inner.beta.chat.completions.parse.await_count == 1
 
     @pytest.mark.asyncio
-    async def test_length_raises_immediately_without_retry(self, client_and_mock):
-        """parse() must NOT retry on length — truncated JSON cannot be recovered."""
+    async def test_length_raises_immediately_without_temperature(self, client_and_mock):
+        """Without a temperature kwarg there is nothing to increment — raises on the first attempt."""
         client, mock_inner = client_and_mock
         mock_inner.beta.chat.completions.parse.return_value = _parse_response(_parse_choice(finish_reason="length"))
 
@@ -731,6 +731,36 @@ class TestParse:
             await client.parse("gpt-4o", [], _Schema)
 
         assert mock_inner.beta.chat.completions.parse.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_retries_with_higher_temperature_then_succeeds(self, client_and_mock):
+        """A truncated response is retried with higher temperature; a complete response ends the loop."""
+        client, mock_inner = client_and_mock
+        expected = _Schema(value="ok")
+        mock_inner.beta.chat.completions.parse.side_effect = [
+            _parse_response(_parse_choice(finish_reason="length")),
+            _parse_response(_parse_choice(parsed=expected)),
+        ]
+        initial_temp = 0.5
+
+        result = await client.parse("gpt-4o", [], _Schema, temperature=initial_temp)
+
+        assert result is expected
+        assert mock_inner.beta.chat.completions.parse.await_count == 2
+        _, second_call_kwargs = mock_inner.beta.chat.completions.parse.call_args_list[1]
+        assert second_call_kwargs["temperature"] == pytest.approx(initial_temp + client._temperature_increment)
+
+    @pytest.mark.asyncio
+    async def test_raises_after_all_retries_exhausted(self, client_and_mock):
+        """If every attempt is truncated, MaxTokensExceededError is raised with the attempt count."""
+        client, mock_inner = client_and_mock
+        mock_inner.beta.chat.completions.parse.return_value = _parse_response(_parse_choice(finish_reason="length"))
+
+        with pytest.raises(MaxTokensExceededError) as exc_info:
+            await client.parse("gpt-4o", [], _Schema, temperature=0.7)
+
+        assert exc_info.value.attempts == client._max_tokens_retries + 1
+        assert mock_inner.beta.chat.completions.parse.await_count == client._max_tokens_retries + 1
 
     @pytest.mark.asyncio
     async def test_refusal_raises_model_refusal_error(self, client_and_mock):
