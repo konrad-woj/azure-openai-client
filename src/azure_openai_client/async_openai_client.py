@@ -91,6 +91,8 @@ class AsyncAzureOpenAIClient:
         max_tokens_retries: int = 2,
         temperature_increment: float = 0.1,
         max_temperature: float = 1.2,
+        frequency_penalty_increment: float = 0.3,
+        max_frequency_penalty: float = 1.0,
         domain_system_prompt: str | None = None,
     ) -> None:
         """
@@ -103,11 +105,14 @@ class AsyncAzureOpenAIClient:
             retry_base_delay: Base delay in seconds for retry backoff (doubles each attempt).
             retry_jitter: Percentage jitter to prevent thundering herd (e.g. 0.1 for ±10%).
             max_tokens_retries: Max attempts for MAX_TOKENS error which sometimes is triggered by
-                infinite loops of generated content. Only applies to chat() method, not parse(), since
-                truncated structured output cannot be recovered by adjusting temperature.
-            temperature_increment: Amount to increase temperature on each max_tokens retry to encourage
-                different token selection to fix the generation loop.
+                infinite loops of generated content. Applies to both chat() and parse() — each retry
+                is a fresh call with adjusted generation parameters to break the loop.
+            temperature_increment: Amount to increase temperature on each max_tokens retry.
+                Used when temperature is present in the request kwargs.
             max_temperature: Upper bound for temperature when retrying after max_tokens truncation.
+            frequency_penalty_increment: Amount to increase frequency_penalty on each max_tokens retry.
+                Used as fallback when temperature is absent (e.g. reasoning models that reject it).
+            max_frequency_penalty: Upper bound for frequency_penalty when retrying after max_tokens truncation.
             domain_system_prompt: System prompt prepended to every request that lacks one. When omitted,
                 falls back to the DOMAIN_SYSTEM_PROMPT environment variable.
         """
@@ -118,6 +123,8 @@ class AsyncAzureOpenAIClient:
         self._max_tokens_retries = max_tokens_retries
         self._temperature_increment = temperature_increment
         self._max_temperature = max_temperature
+        self._frequency_penalty_increment = frequency_penalty_increment
+        self._max_frequency_penalty = max_frequency_penalty
         self._domain_system_prompt: str = (
             domain_system_prompt if domain_system_prompt is not None else os.environ.get("DOMAIN_SYSTEM_PROMPT", "")
         )
@@ -174,10 +181,13 @@ class AsyncAzureOpenAIClient:
                 )
 
             if not self._is_length_truncated(response):
+                if self._is_content_filter_response(response):
+                    results = getattr(response.choices[0], "content_filter_results", None)
+                    log.warning("content_filter_blocked", deployment=deployment)
+                    raise ContentFilterError(results)
                 return response
 
             current_temperature = self._handle_length_truncation(kwargs, current_temperature, attempt, deployment)
-            kwargs["temperature"] = current_temperature
 
         raise RuntimeError(  # pragma: no cover
             "Unreachable: max-tokens retry loop exhausted without returning or raising"
@@ -231,16 +241,27 @@ class AsyncAzureOpenAIClient:
             ValueError: Unexpected finish_reason returned by the API.
         """
         messages = self._prepend_domain_system_prompt(messages)
-        async with self._semaphore:
-            chat = await self._with_retry(
-                self._validated_call(self._client.beta.chat.completions.parse),
-                model=deployment,
-                messages=messages,
-                response_format=response_format,
-                **kwargs,
-            )
-        self._check_parse_result(chat.choices[0])
-        return chat.choices[0].message.parsed
+        current_temperature: float | None = kwargs.get("temperature")
+
+        for attempt in range(self._max_tokens_retries + 1):
+            async with self._semaphore:
+                chat = await self._with_retry(
+                    self._validated_call(self._client.beta.chat.completions.parse),
+                    model=deployment,
+                    messages=messages,
+                    response_format=response_format,
+                    **kwargs,
+                )
+
+            if not self._is_length_truncated(chat):
+                self._check_parse_result(chat.choices[0])
+                return chat.choices[0].message.parsed
+
+            current_temperature = self._handle_length_truncation(kwargs, current_temperature, attempt, deployment)
+
+        raise RuntimeError(  # pragma: no cover
+            "Unreachable: max-tokens retry loop exhausted without returning or raising"
+        )
 
     async def batch_parse(
         self,
@@ -320,6 +341,11 @@ class AsyncAzureOpenAIClient:
         return bool(response.choices and response.choices[0].finish_reason == "length")
 
     @staticmethod
+    def _is_content_filter_response(response: ChatCompletion) -> bool:
+        """Return True when Azure blocked the response via content filter (finish_reason='content_filter')."""
+        return bool(response.choices and response.choices[0].finish_reason == "content_filter")
+
+    @staticmethod
     def _is_content_filter_error(e: BadRequestError) -> bool:
         """Return True when *e* is an Azure content-filter rejection.
 
@@ -343,34 +369,61 @@ class AsyncAzureOpenAIClient:
         current_temperature: float | None,
         attempt: int,
         deployment: str,
-    ) -> float:
-        """Return incremented temperature for the next retry, or raise MaxTokensExceededError."""
+    ) -> float | None:
+        """Adjust generation kwargs in place for the next retry, or raise MaxTokensExceededError.
+
+        Uses temperature when present; falls back to frequency_penalty for reasoning models
+        or any call made without an explicit temperature. Returns the updated temperature
+        (or None when using the frequency_penalty strategy) so the caller can track it.
+        """
         max_tokens = kwargs.get("max_tokens") or kwargs.get("max_completion_tokens")
+        use_temperature = current_temperature is not None
 
-        if attempt < self._max_tokens_retries and current_temperature is not None:
-            new_temp = min(current_temperature + self._temperature_increment, self._max_temperature)
-            log.warning(
-                "response_truncated",
-                max_tokens=max_tokens,
-                deployment=deployment,
-                new_temperature=new_temp,
-                attempt=attempt + 1,
-                max_attempts=self._max_tokens_retries,
-            )
-            return new_temp
+        if attempt < self._max_tokens_retries:
+            if use_temperature:
+                new_temp = min(current_temperature + self._temperature_increment, self._max_temperature)
+                log.warning(
+                    "response_truncated",
+                    max_tokens=max_tokens,
+                    deployment=deployment,
+                    strategy="temperature",
+                    new_temperature=new_temp,
+                    attempt=attempt + 1,
+                    max_attempts=self._max_tokens_retries,
+                )
+                kwargs["temperature"] = new_temp
+                return new_temp
+            else:
+                current_penalty = kwargs.get("frequency_penalty", 0.0)
+                new_penalty = min(current_penalty + self._frequency_penalty_increment, self._max_frequency_penalty)
+                log.warning(
+                    "response_truncated",
+                    max_tokens=max_tokens,
+                    deployment=deployment,
+                    strategy="frequency_penalty",
+                    new_frequency_penalty=new_penalty,
+                    attempt=attempt + 1,
+                    max_attempts=self._max_tokens_retries,
+                )
+                kwargs["frequency_penalty"] = new_penalty
+                return None
 
+        if use_temperature:
+            note = f" with temperature up to {current_temperature:.2f}"
+        else:
+            note = f" with frequency_penalty up to {kwargs.get('frequency_penalty', 0.0):.2f}"
         log.error(
             "response_still_truncated",
             attempts=attempt + 1,
             max_tokens=max_tokens,
             deployment=deployment,
             temperature=current_temperature,
+            frequency_penalty=kwargs.get("frequency_penalty"),
         )
-        temp_note = f" with temperature up to {current_temperature:.2f}" if current_temperature is not None else ""
         raise MaxTokensExceededError(
             f"Model response truncated (finish_reason='length'): output hit the max_tokens limit "
             f"(max_tokens={max_tokens}). Still incomplete after {attempt + 1} attempt(s)"
-            f"{temp_note}. Consider increasing the max_tokens parameter.",
+            f"{note}. Consider increasing the max_tokens parameter.",
             max_tokens=max_tokens,
             attempts=attempt + 1,
         )
@@ -387,6 +440,7 @@ class AsyncAzureOpenAIClient:
         """
         reason = choice.finish_reason.lower()
         if reason == "content_filter":
+            log.warning("content_filter_blocked")
             raise ContentFilterError(getattr(choice, "content_filter_results", None))
         if reason == "length":
             raise MaxTokensExceededError(
@@ -440,6 +494,7 @@ class AsyncAzureOpenAIClient:
                         if isinstance(body, dict)
                         else None
                     )
+                    log.warning("content_filter_blocked")
                     raise ContentFilterError(results) from e
                 self._retry_delay_or_raise(e, attempt)  # always raises for BadRequestError
             except Exception as e:

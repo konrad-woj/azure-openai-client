@@ -92,6 +92,23 @@ class TestPrependDomainSystemPrompt:
         assert call_kwargs["messages"][0] == {"role": "system", "content": "Be concise."}
 
 
+class TestIsContentFilterResponse:
+    def test_content_filter_finish_reason_returns_true(self):
+        r = MagicMock()
+        r.choices = [MagicMock(finish_reason="content_filter")]
+        assert AsyncAzureOpenAIClient._is_content_filter_response(r) is True
+
+    def test_stop_finish_reason_returns_false(self):
+        r = MagicMock()
+        r.choices = [MagicMock(finish_reason="stop")]
+        assert AsyncAzureOpenAIClient._is_content_filter_response(r) is False
+
+    def test_empty_choices_returns_false(self):
+        r = MagicMock()
+        r.choices = []
+        assert AsyncAzureOpenAIClient._is_content_filter_response(r) is False
+
+
 class TestIsLengthTruncated:
     def test_empty_choices_returns_false(self):
         r = MagicMock()
@@ -326,6 +343,36 @@ class TestChat:
         assert mock_inner.chat.completions.create.await_count == 2
 
     @pytest.mark.asyncio
+    async def test_content_filter_response_raises_content_filter_error(self, client_and_mock):
+        """chat() must raise ContentFilterError when finish_reason='content_filter' in the response."""
+        client, mock_inner = client_and_mock
+        cf_results = {"sexual": {"filtered": True, "severity": "high"}}
+        response = MagicMock(usage=None)
+        response.choices = [MagicMock(finish_reason="content_filter", content_filter_results=cf_results)]
+        mock_inner.chat.completions.create.return_value = response
+
+        with pytest.raises(ContentFilterError) as exc_info:
+            await client.chat("gpt-4.1-mini", [{"role": "user", "content": "hi"}])
+
+        assert exc_info.value.content_filter_results is cf_results
+        assert mock_inner.chat.completions.create.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_content_filter_response_without_results_attribute(self, client_and_mock):
+        """content_filter_results may be absent on some Azure responses — getattr fallback must not crash."""
+        client, mock_inner = client_and_mock
+        response = MagicMock(usage=None)
+        choice = MagicMock(finish_reason="content_filter")
+        del choice.content_filter_results
+        response.choices = [choice]
+        mock_inner.chat.completions.create.return_value = response
+
+        with pytest.raises(ContentFilterError) as exc_info:
+            await client.chat("gpt-4.1-mini", [])
+
+        assert exc_info.value.content_filter_results is None
+
+    @pytest.mark.asyncio
     async def test_malformed_response_retries_then_raises(self, client_and_mock):
         """Azure Front Door can return HTTP 200 with an HTML body; the openai SDK
         then falls back to ``response.text`` (a plain ``str``).  ``chat()`` must
@@ -380,16 +427,21 @@ def _ok_response():
 
 class TestMaxTokensRetry:
     @pytest.mark.asyncio
-    async def test_raises_max_tokens_exceeded_when_no_temperature(self, client_and_mock):
-        """Without a temperature kwarg there is nothing to bump — should raise immediately."""
+    async def test_retries_with_frequency_penalty_when_no_temperature(self, client_and_mock):
+        """Without temperature, each retry increments frequency_penalty instead."""
         client, mock_inner = client_and_mock
         mock_inner.chat.completions.create.return_value = _truncated_response()
 
-        with pytest.raises(MaxTokensExceededError):
+        with pytest.raises(MaxTokensExceededError) as exc_info:
             await client.chat("gpt-4.1-mini", [], max_tokens=10)
 
-        # Only one attempt — no retry possible without a temperature to increment.
-        assert mock_inner.chat.completions.create.await_count == 1
+        assert exc_info.value.attempts == client._max_tokens_retries + 1
+        assert mock_inner.chat.completions.create.await_count == client._max_tokens_retries + 1
+        # Each call after the first must receive a higher frequency_penalty.
+        penalties = [kw.get("frequency_penalty", 0.0) for _, kw in mock_inner.chat.completions.create.call_args_list]
+        assert penalties[0] == 0.0
+        for i in range(1, len(penalties)):
+            assert penalties[i] > penalties[i - 1]
 
     @pytest.mark.asyncio
     async def test_retries_with_higher_temperature_then_succeeds(self, client_and_mock):
@@ -675,15 +727,52 @@ class TestParse:
         assert mock_inner.beta.chat.completions.parse.await_count == 1
 
     @pytest.mark.asyncio
-    async def test_length_raises_immediately_without_retry(self, client_and_mock):
-        """parse() must NOT retry on length — truncated JSON cannot be recovered."""
+    async def test_retries_with_frequency_penalty_when_no_temperature(self, client_and_mock):
+        """Without temperature, each retry increments frequency_penalty instead."""
         client, mock_inner = client_and_mock
         mock_inner.beta.chat.completions.parse.return_value = _parse_response(_parse_choice(finish_reason="length"))
 
-        with pytest.raises(MaxTokensExceededError):
+        with pytest.raises(MaxTokensExceededError) as exc_info:
             await client.parse("gpt-4o", [], _Schema)
 
-        assert mock_inner.beta.chat.completions.parse.await_count == 1
+        assert exc_info.value.attempts == client._max_tokens_retries + 1
+        assert mock_inner.beta.chat.completions.parse.await_count == client._max_tokens_retries + 1
+        penalties = [
+            kw.get("frequency_penalty", 0.0) for _, kw in mock_inner.beta.chat.completions.parse.call_args_list
+        ]
+        assert penalties[0] == 0.0
+        for i in range(1, len(penalties)):
+            assert penalties[i] > penalties[i - 1]
+
+    @pytest.mark.asyncio
+    async def test_retries_with_higher_temperature_then_succeeds(self, client_and_mock):
+        """A truncated response is retried with higher temperature; a complete response ends the loop."""
+        client, mock_inner = client_and_mock
+        expected = _Schema(value="ok")
+        mock_inner.beta.chat.completions.parse.side_effect = [
+            _parse_response(_parse_choice(finish_reason="length")),
+            _parse_response(_parse_choice(parsed=expected)),
+        ]
+        initial_temp = 0.5
+
+        result = await client.parse("gpt-4o", [], _Schema, temperature=initial_temp)
+
+        assert result is expected
+        assert mock_inner.beta.chat.completions.parse.await_count == 2
+        _, second_call_kwargs = mock_inner.beta.chat.completions.parse.call_args_list[1]
+        assert second_call_kwargs["temperature"] == pytest.approx(initial_temp + client._temperature_increment)
+
+    @pytest.mark.asyncio
+    async def test_raises_after_all_retries_exhausted(self, client_and_mock):
+        """If every attempt is truncated, MaxTokensExceededError is raised with the attempt count."""
+        client, mock_inner = client_and_mock
+        mock_inner.beta.chat.completions.parse.return_value = _parse_response(_parse_choice(finish_reason="length"))
+
+        with pytest.raises(MaxTokensExceededError) as exc_info:
+            await client.parse("gpt-4o", [], _Schema, temperature=0.7)
+
+        assert exc_info.value.attempts == client._max_tokens_retries + 1
+        assert mock_inner.beta.chat.completions.parse.await_count == client._max_tokens_retries + 1
 
     @pytest.mark.asyncio
     async def test_refusal_raises_model_refusal_error(self, client_and_mock):
