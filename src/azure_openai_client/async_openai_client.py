@@ -103,8 +103,8 @@ class AsyncAzureOpenAIClient:
             retry_base_delay: Base delay in seconds for retry backoff (doubles each attempt).
             retry_jitter: Percentage jitter to prevent thundering herd (e.g. 0.1 for ±10%).
             max_tokens_retries: Max attempts for MAX_TOKENS error which sometimes is triggered by
-                infinite loops of generated content. Only applies to chat() method, not parse(), since
-                truncated structured output cannot be recovered by adjusting temperature.
+                infinite loops of generated content. Applies to both chat() and parse() — each retry
+                is a fresh call with incremented temperature to break the generation loop.
             temperature_increment: Amount to increase temperature on each max_tokens retry to encourage
                 different token selection to fix the generation loop.
             max_temperature: Upper bound for temperature when retrying after max_tokens truncation.
@@ -235,16 +235,28 @@ class AsyncAzureOpenAIClient:
             ValueError: Unexpected finish_reason returned by the API.
         """
         messages = self._prepend_domain_system_prompt(messages)
-        async with self._semaphore:
-            chat = await self._with_retry(
-                self._validated_call(self._client.beta.chat.completions.parse),
-                model=deployment,
-                messages=messages,
-                response_format=response_format,
-                **kwargs,
-            )
-        self._check_parse_result(chat.choices[0])
-        return chat.choices[0].message.parsed
+        current_temperature: float | None = kwargs.get("temperature")
+
+        for attempt in range(self._max_tokens_retries + 1):
+            async with self._semaphore:
+                chat = await self._with_retry(
+                    self._validated_call(self._client.beta.chat.completions.parse),
+                    model=deployment,
+                    messages=messages,
+                    response_format=response_format,
+                    **kwargs,
+                )
+
+            if not self._is_length_truncated(chat):
+                self._check_parse_result(chat.choices[0])
+                return chat.choices[0].message.parsed
+
+            current_temperature = self._handle_length_truncation(kwargs, current_temperature, attempt, deployment)
+            kwargs["temperature"] = current_temperature
+
+        raise RuntimeError(  # pragma: no cover
+            "Unreachable: max-tokens retry loop exhausted without returning or raising"
+        )
 
     async def batch_parse(
         self,
