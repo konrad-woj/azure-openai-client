@@ -438,10 +438,7 @@ class TestMaxTokensRetry:
         assert exc_info.value.attempts == client._max_tokens_retries + 1
         assert mock_inner.chat.completions.create.await_count == client._max_tokens_retries + 1
         # Each call after the first must receive a higher frequency_penalty.
-        penalties = [
-            kw.get("frequency_penalty", 0.0)
-            for _, kw in mock_inner.chat.completions.create.call_args_list
-        ]
+        penalties = [kw.get("frequency_penalty", 0.0) for _, kw in mock_inner.chat.completions.create.call_args_list]
         assert penalties[0] == 0.0
         for i in range(1, len(penalties)):
             assert penalties[i] > penalties[i - 1]
@@ -741,8 +738,7 @@ class TestParse:
         assert exc_info.value.attempts == client._max_tokens_retries + 1
         assert mock_inner.beta.chat.completions.parse.await_count == client._max_tokens_retries + 1
         penalties = [
-            kw.get("frequency_penalty", 0.0)
-            for _, kw in mock_inner.beta.chat.completions.parse.call_args_list
+            kw.get("frequency_penalty", 0.0) for _, kw in mock_inner.beta.chat.completions.parse.call_args_list
         ]
         assert penalties[0] == 0.0
         for i in range(1, len(penalties)):
