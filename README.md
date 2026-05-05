@@ -17,6 +17,12 @@ A production-grade async client for Azure OpenAI with automatic retries, concurr
 pip install azure-openai-client
 ```
 
+For LangGraph / LangChain support:
+
+```bash
+pip install "azure-openai-client[langgraph]"
+```
+
 Requires Python >=3.12.
 
 ## Configuration
@@ -174,6 +180,87 @@ except MalformedResponseError as e:
 | Malformed HTML response | Yes                                 |
 
 > **Note:** Some newer models (e.g. GPT-5-mini) reject `max_tokens` or explicit `temperature` values. The client detects these errors and automatically retries with the corrected parameters without consuming a retry slot.
+
+## LangGraph adapter
+
+`AzureOpenAILangChainAdapter` wraps the client as a LangChain `BaseChatModel`, making it a drop-in replacement for `AzureChatOpenAI` in any LangGraph agent. All custom behaviour — retries, semaphore, content-filter extraction, max-tokens recovery — runs transparently inside the adapter.
+
+### Basic usage
+
+```python
+from azure_openai_client import AsyncAzureOpenAIClient, AzureOpenAILangChainAdapter
+
+llm = AzureOpenAILangChainAdapter(
+    client=AsyncAzureOpenAIClient.get_instance(),
+    deployment="gpt-4.1",
+    model_name="gpt-4.1",
+)
+
+response = await llm.ainvoke([{"role": "user", "content": "Hello!"}])
+print(response.content)
+```
+
+### Tool calling
+
+```python
+from langchain_core.tools import tool
+
+@tool
+def get_weather(city: str) -> str:
+    """Return the current weather for a city."""
+    return f"Sunny in {city}"
+
+llm_with_tools = llm.bind_tools([get_weather])
+```
+
+### Structured output
+
+```python
+from pydantic import BaseModel
+
+class Sentiment(BaseModel):
+    label: str
+    score: float
+
+result = await llm.with_structured_output(Sentiment).ainvoke([
+    {"role": "user", "content": "The product is great!"}
+])
+# result is a validated Sentiment instance
+print(result.label, result.score)
+```
+
+### Inside a LangGraph agent
+
+```python
+from typing import Annotated, TypedDict
+from langchain_core.messages import HumanMessage
+from langgraph.graph import END, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+
+class State(TypedDict):
+    messages: Annotated[list, add_messages]
+
+llm = AzureOpenAILangChainAdapter(client=AsyncAzureOpenAIClient.get_instance(), deployment="gpt-4.1")
+llm_with_tools = llm.bind_tools([get_weather])
+
+async def llm_node(state: State):
+    return {"messages": [await llm_with_tools.ainvoke(state["messages"])]}
+
+def route(state: State):
+    last = state["messages"][-1]
+    return "tools" if getattr(last, "tool_calls", None) else END
+
+graph = StateGraph(State)
+graph.add_node("llm", llm_node)
+graph.add_node("tools", ToolNode([get_weather]))
+graph.set_entry_point("llm")
+graph.add_conditional_edges("llm", route)
+graph.add_edge("tools", "llm")
+
+result = await graph.compile().ainvoke({"messages": [HumanMessage("Weather in Warsaw?")]})
+print(result["messages"][-1].content)
+```
 
 ## Development
 
