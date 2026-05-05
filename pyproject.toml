@@ -9,11 +9,20 @@ dependencies = [
     "openai>=2.30.0",
 ]
 
+[project.optional-dependencies]
+langgraph = [
+    "langchain-core>=0.3.0",
+    "langgraph>=0.2.0",
+]
+
 [dependency-groups]
 dev = [
+    "pyright>=1.1.0",
     "pytest>=8.3.5",
     "pytest-asyncio>=0.25.0",
     "taskipy>=1.14.0",
+    "langchain-core>=0.3.0",
+    "langgraph>=0.2.0",
 ]
 
 [build-system]
@@ -41,7 +50,7 @@ venvPath = "."
 venv = ".venv"
 
 [tool.taskipy.tasks]
-precommits = { cmd = "uvx ruff format . && uvx ruff check . --fix --unsafe-fixes && uvx pyright .", help = "Lint, format and typecheck Python codebase" }
+precommits = { cmd = "uvx ruff format . && uvx ruff check . --fix --unsafe-fixes && uv run pyright .", help = "Lint, format and typecheck Python codebase" }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
