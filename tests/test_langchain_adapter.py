@@ -1,0 +1,298 @@
+"""Integration tests for AzureOpenAILangChainAdapter inside LangGraph.
+
+Every test exercises a scenario a LangGraph agent would encounter and
+confirms either the right result or the right exception emerges — including
+the custom error types (ContentFilterError, MaxTokensExceededError,
+ModelRefusalError) and retry/concurrency behaviours that AsyncAzureOpenAIClient
+provides but native LangChain clients do not.
+
+Run with:  uv sync --extra langgraph && pytest tests/test_langchain_adapter.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from typing import Annotated, TypedDict
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+pytest.importorskip("langchain_core", reason="install with: uv sync --extra langgraph")
+pytest.importorskip("langgraph", reason="install with: uv sync --extra langgraph")
+
+from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.tools import tool
+from langgraph.graph import END, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+from openai import APIConnectionError, BadRequestError
+from pydantic import BaseModel
+
+from azure_openai_client.async_openai_client import AsyncAzureOpenAIClient
+from azure_openai_client.exceptions import (
+    ContentFilterError,
+    MaxTokensExceededError,
+    ModelRefusalError,
+)
+from azure_openai_client.langchain_adapter import AzureOpenAILangChainAdapter
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+class State(TypedDict):
+    messages: Annotated[list, add_messages]
+
+
+def _make_completion(
+    content: str | None = "hello",
+    tool_calls: list | None = None,
+    finish_reason: str = "stop",
+) -> MagicMock:
+    """Minimal ChatCompletion-like mock that satisfies _validated_call and _log_usage."""
+    completion = MagicMock()
+    completion.id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
+    completion.model = "gpt-4.1"
+    choice = MagicMock()
+    choice.finish_reason = finish_reason
+    choice.message.content = content
+    choice.message.tool_calls = tool_calls
+    completion.choices = [choice]
+    completion.usage.prompt_tokens = 10
+    completion.usage.completion_tokens = 5
+    completion.usage.total_tokens = 15
+    return completion
+
+
+def _make_parse_result(finish_reason: str = "stop", parsed=None, refusal: str | None = None) -> MagicMock:
+    result = MagicMock()
+    choice = MagicMock(finish_reason=finish_reason)
+    choice.message.parsed = parsed
+    choice.message.refusal = refusal
+    result.choices = [choice]
+    result.usage = None
+    return result
+
+
+def _make_api_tool_call(call_id: str = "call_1", name: str = "add", arguments: str = '{"a": 1, "b": 2}') -> MagicMock:
+    tc = MagicMock()
+    tc.id = call_id
+    tc.type = "function"
+    tc.function.name = name
+    tc.function.arguments = arguments
+    return tc
+
+
+def _make_content_filter_bad_request() -> BadRequestError:
+    """BadRequestError using Azure's nested content_filter body format."""
+    response = MagicMock()
+    response.status_code = 400
+    body = {
+        "error": {
+            "code": "content_filter",
+            "innererror": {"content_filter_result": {"hate": {"filtered": True, "severity": "high"}}},
+        }
+    }
+    return BadRequestError(message="content filter", response=response, body=body)
+
+
+# ---------------------------------------------------------------------------
+# Fixtures — uses a real AsyncAzureOpenAIClient so the full error-handling
+# pipeline runs; only the inner AsyncAzureOpenAI HTTP layer is mocked.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def inner_mock() -> MagicMock:
+    m = MagicMock()
+    m.chat.completions.create = AsyncMock(return_value=_make_completion())
+    m.beta.chat.completions.parse = AsyncMock(return_value=_make_parse_result())
+    return m
+
+
+@pytest.fixture
+def real_client(inner_mock: MagicMock) -> AsyncAzureOpenAIClient:
+    with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI", return_value=inner_mock):
+        return AsyncAzureOpenAIClient(max_concurrency=5, max_retries=3)
+
+
+@pytest.fixture
+def adapter(real_client: AsyncAzureOpenAIClient) -> AzureOpenAILangChainAdapter:
+    return AzureOpenAILangChainAdapter(client=real_client, deployment="gpt-4.1", model_name="gpt-4.1")
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
+class TestAdapterInLangGraph:
+    async def test_basic_completion_in_graph(self, adapter, inner_mock):
+        """Normal response flows from Azure through the adapter to the graph state."""
+        inner_mock.chat.completions.create.return_value = _make_completion("Hello from Azure!")
+
+        async def llm_node(state: State):
+            return {"messages": [await adapter.ainvoke(state["messages"])]}
+
+        g = StateGraph(State)
+        g.add_node("llm", llm_node)
+        g.set_entry_point("llm")
+        g.add_edge("llm", END)
+
+        result = await g.compile().ainvoke({"messages": [HumanMessage("hi")]})
+        assert result["messages"][-1].content == "Hello from Azure!"
+
+    async def test_tool_calling_agent_loop(self, adapter, inner_mock):
+        """AIMessage.tool_calls drives ToolNode routing; second LLM call receives the tool result."""
+
+        @tool
+        def add(a: int, b: int) -> int:
+            """Add two numbers."""
+            return a + b
+
+        inner_mock.chat.completions.create.side_effect = [
+            _make_completion(content=None, finish_reason="tool_calls", tool_calls=[_make_api_tool_call()]),
+            _make_completion("The answer is 3"),
+        ]
+
+        llm = adapter.bind_tools([add])
+
+        async def llm_node(state: State):
+            return {"messages": [await llm.ainvoke(state["messages"])]}
+
+        def route(state: State) -> str:
+            return "tools" if getattr(state["messages"][-1], "tool_calls", None) else END
+
+        g = StateGraph(State)
+        g.add_node("llm", llm_node)
+        g.add_node("tools", ToolNode([add]))
+        g.set_entry_point("llm")
+        g.add_conditional_edges("llm", route)
+        g.add_edge("tools", "llm")
+
+        result = await g.compile().ainvoke({"messages": [HumanMessage("What is 1 + 2?")]})
+
+        assert inner_mock.chat.completions.create.call_count == 2
+        assert result["messages"][-1].content == "The answer is 3"
+        # ToolMessage must appear in history so the second LLM call sees the tool result.
+        assert any(isinstance(m, ToolMessage) for m in result["messages"])
+
+    async def test_structured_output_returns_typed_pydantic_instance(self, adapter, inner_mock):
+        """with_structured_output routes through client.parse() and returns a typed object."""
+
+        class Sentiment(BaseModel):
+            label: str
+            score: float
+
+        inner_mock.beta.chat.completions.parse.return_value = _make_parse_result(
+            parsed=Sentiment(label="positive", score=0.9)
+        )
+
+        result = await adapter.with_structured_output(Sentiment).ainvoke([HumanMessage("Great product!")])
+
+        assert isinstance(result, Sentiment)
+        assert result.label == "positive"
+
+    async def test_content_filter_error_propagates_through_graph(self, adapter, inner_mock):
+        """Azure's nested content_filter error becomes ContentFilterError with filter results attached."""
+        inner_mock.chat.completions.create.side_effect = _make_content_filter_bad_request()
+
+        async def llm_node(state: State):
+            return {"messages": [await adapter.ainvoke(state["messages"])]}
+
+        g = StateGraph(State)
+        g.add_node("llm", llm_node)
+        g.set_entry_point("llm")
+        g.add_edge("llm", END)
+
+        with pytest.raises(ContentFilterError) as exc_info:
+            await g.compile().ainvoke({"messages": [HumanMessage("bad prompt")]})
+
+        assert exc_info.value.content_filter_results is not None
+
+    async def test_max_tokens_error_propagates_from_chat(self, adapter, inner_mock):
+        """finish_reason='length' (no temperature kwarg) raises MaxTokensExceededError after retry loop."""
+        inner_mock.chat.completions.create.return_value = _make_completion(finish_reason="length")
+
+        async def llm_node(state: State):
+            return {"messages": [await adapter.ainvoke(state["messages"])]}
+
+        g = StateGraph(State)
+        g.add_node("llm", llm_node)
+        g.set_entry_point("llm")
+        g.add_edge("llm", END)
+
+        with pytest.raises(MaxTokensExceededError):
+            await g.compile().ainvoke({"messages": [HumanMessage("write a book")]})
+
+    async def test_max_tokens_error_propagates_from_structured_output(self, adapter, inner_mock):
+        """parse() with finish_reason='length' becomes MaxTokensExceededError through with_structured_output."""
+
+        class Answer(BaseModel):
+            value: int
+
+        inner_mock.beta.chat.completions.parse.return_value = _make_parse_result(finish_reason="length")
+
+        with pytest.raises(MaxTokensExceededError):
+            await adapter.with_structured_output(Answer).ainvoke([HumanMessage("write a book")])
+
+    async def test_model_refusal_propagates_from_structured_output(self, adapter, inner_mock):
+        """Model refusal in parse() becomes ModelRefusalError with the refusal text attached."""
+
+        class Answer(BaseModel):
+            value: int
+
+        inner_mock.beta.chat.completions.parse.return_value = _make_parse_result(refusal="I cannot help with that")
+
+        with pytest.raises(ModelRefusalError) as exc_info:
+            await adapter.with_structured_output(Answer).ainvoke([HumanMessage("bad request")])
+
+        assert "I cannot help with that" in str(exc_info.value)
+
+    async def test_transient_error_retried_transparently(self, adapter, inner_mock):
+        """APIConnectionError is retried inside the client; the graph sees only the final success."""
+        inner_mock.chat.completions.create.side_effect = [
+            APIConnectionError(request=MagicMock()),
+            _make_completion("recovered after retry"),
+        ]
+
+        async def llm_node(state: State):
+            return {"messages": [await adapter.ainvoke(state["messages"])]}
+
+        g = StateGraph(State)
+        g.add_node("llm", llm_node)
+        g.set_entry_point("llm")
+        g.add_edge("llm", END)
+
+        result = await g.compile().ainvoke({"messages": [HumanMessage("hi")]})
+
+        assert result["messages"][-1].content == "recovered after retry"
+        assert inner_mock.chat.completions.create.call_count == 2
+
+    async def test_semaphore_caps_concurrent_calls_across_parallel_graph_branches(self):
+        """Per-event-loop semaphore is respected even when graph branches run concurrently."""
+        concurrent = 0
+        peak = 0
+
+        async def tracked_create(**kwargs):
+            nonlocal concurrent, peak
+            concurrent += 1
+            peak = max(peak, concurrent)
+            await asyncio.sleep(0.05)
+            concurrent -= 1
+            return _make_completion()
+
+        inner = MagicMock()
+        inner.chat.completions.create = tracked_create
+        inner.beta.chat.completions.parse = AsyncMock()
+
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI", return_value=inner):
+            client = AsyncAzureOpenAIClient(max_concurrency=2, max_retries=1)
+
+        limited = AzureOpenAILangChainAdapter(client=client, deployment="gpt-4.1", model_name="gpt-4.1")
+
+        await asyncio.gather(*[limited.ainvoke([HumanMessage("q")]) for _ in range(6)])
+
+        assert peak <= 2
