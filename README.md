@@ -23,18 +23,20 @@ For LangGraph / LangChain support:
 pip install "azure-openai-client[langgraph]"
 ```
 
-Requires Python >=3.12.
+Requires Python >=3.13.
 
 ## Configuration
 
 Set the following environment variables before using the client:
 
-| Variable               | Description                              | Required |
-|------------------------|------------------------------------------|----------|
-| `AZURE_ENDPOINT`       | Azure OpenAI endpoint URL                | Yes      |
-| `OPENAI_API_KEY`       | Azure OpenAI API key                     | Yes      |
-| `OPENAI_API_VERSION`   | API version (e.g. `2025-01-01-preview`)  | Yes      |
-| `DOMAIN_SYSTEM_PROMPT` | System prompt prepended to every request | No       |
+| Variable                     | Description                              | Required |
+|-------------------------------|------------------------------------------|----------|
+| `AZURE_OPENAI_ENDPOINT`      | Azure OpenAI endpoint URL                | Yes      |
+| `AZURE_OPENAI_API_KEY`      | Azure OpenAI API key                     | Yes      |
+| `AZURE_OPENAI_API_VERSION`  | API version (e.g. `2025-01-01-preview`)  | Yes      |
+| `DOMAIN_SYSTEM_PROMPT`       | System prompt prepended to every request | No       |
+
+Deprecated fallbacks (used when the variables above are unset): `AZURE_ENDPOINT`, `OPENAI_API_KEY`, `OPENAI_API_VERSION`.
 
 ## Usage
 

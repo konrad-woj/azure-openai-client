@@ -9,7 +9,7 @@ Usage:
     from azure_openai_client import AsyncAzureOpenAIClient, AzureOpenAILangChainAdapter
 
     llm = AzureOpenAILangChainAdapter(
-        client=AsyncAzureOpenAIClient.get_instance(),
+        client=AsyncAzureOpenAIClient(),
         deployment="gpt-4.1",
         model_name="gpt-4.1",
     )
@@ -39,9 +39,10 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from langchain_core.messages.ai import UsageMetadata
+from langchain_core.messages.ai import InputTokenDetails, UsageMetadata
 from langchain_core.outputs import ChatGeneration, ChatResult
 from openai.types.chat import ChatCompletion
+from openai.types.completion_usage import CompletionUsage
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import ConfigDict, Field
 
@@ -96,6 +97,23 @@ def _lc_messages_to_openai(messages: list[BaseMessage]) -> list[dict[str, Any]]:
     return result
 
 
+def _usage_to_metadata(usage: CompletionUsage | None) -> UsageMetadata | None:
+    """Convert an OpenAI CompletionUsage into LangChain's UsageMetadata.
+
+    Includes the cached-token breakdown (Azure OpenAI prompt caching) so cost
+    tracking can distinguish cache-read tokens from fresh input tokens.
+    """
+    if usage is None:
+        return None
+    cached_tokens = getattr(usage.prompt_tokens_details, "cached_tokens", None)
+    return UsageMetadata(
+        input_tokens=usage.prompt_tokens,
+        output_tokens=usage.completion_tokens,
+        total_tokens=usage.total_tokens,
+        input_token_details=InputTokenDetails(cache_read=cached_tokens or 0),
+    )
+
+
 def _openai_response_to_chat_result(response: ChatCompletion) -> ChatResult:
     """Convert an OpenAI ChatCompletion to a LangChain ChatResult.
 
@@ -133,14 +151,7 @@ def _openai_response_to_chat_result(response: ChatCompletion) -> ChatResult:
                     }
                 )
 
-    usage = response.usage
-    usage_metadata: UsageMetadata | None = None
-    if usage:
-        usage_metadata = UsageMetadata(
-            input_tokens=usage.prompt_tokens,
-            output_tokens=usage.completion_tokens,
-            total_tokens=usage.total_tokens,
-        )
+    usage_metadata = _usage_to_metadata(response.usage)
 
     ai_message = AIMessage(
         id=response.id,
@@ -171,7 +182,7 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
     the client's chat() / parse() methods.
 
     Args:
-        client: AsyncAzureOpenAIClient instance (use get_instance() for singleton).
+        client: AsyncAzureOpenAIClient instance.
         deployment: Azure OpenAI deployment name used for every call.
         model_name: Human-readable model name surfaced in LangSmith traces.
     """
@@ -221,11 +232,22 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
         if isinstance(response_format, type) and issubclass(response_format, PydanticBaseModel):
             # Delegate to parse() which adds structured-output-specific error
             # handling (MaxTokensExceededError, ModelRefusalError, etc.).
-            parsed = await self.client.parse(self.deployment, openai_messages, response_format, **kwargs)
+            kwargs.pop("include_usage", None)
+            parsed, usage = await self.client.parse(
+                self.deployment, openai_messages, response_format, include_usage=True, **kwargs
+            )
             # Store the parsed instance in additional_kwargs so the output
             # parser in with_structured_output() can extract it.
             return ChatResult(
-                generations=[ChatGeneration(message=AIMessage(content="", additional_kwargs={"parsed": parsed}))]
+                generations=[
+                    ChatGeneration(
+                        message=AIMessage(
+                            content="",
+                            additional_kwargs={"parsed": parsed},
+                            usage_metadata=_usage_to_metadata(usage),
+                        )
+                    )
+                ]
             )
 
         if response_format is not None:

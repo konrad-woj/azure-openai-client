@@ -40,6 +40,45 @@ def _make_api_status_error(status_code: int) -> APIStatusError:
 
 
 # ---------------------------------------------------------------------------
+# Environment variable configuration
+# ---------------------------------------------------------------------------
+
+
+class TestEnvVarConfiguration:
+    def test_prefers_azure_openai_prefixed_vars(self, monkeypatch):
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://new.example.com")
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "new-key")
+        monkeypatch.setenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview")
+        monkeypatch.setenv("AZURE_ENDPOINT", "https://legacy.example.com")
+        monkeypatch.setenv("OPENAI_API_KEY", "legacy-key")
+        monkeypatch.setenv("OPENAI_API_VERSION", "2024-01-01-preview")
+
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI") as mock_ctor:
+            AsyncAzureOpenAIClient()
+
+        _, call_kwargs = mock_ctor.call_args
+        assert call_kwargs["azure_endpoint"] == "https://new.example.com"
+        assert call_kwargs["api_key"] == "new-key"
+        assert call_kwargs["api_version"] == "2025-01-01-preview"
+
+    def test_falls_back_to_legacy_vars(self, monkeypatch):
+        monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+        monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("AZURE_OPENAI_API_VERSION", raising=False)
+        monkeypatch.setenv("AZURE_ENDPOINT", "https://legacy.example.com")
+        monkeypatch.setenv("OPENAI_API_KEY", "legacy-key")
+        monkeypatch.setenv("OPENAI_API_VERSION", "2024-01-01-preview")
+
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI") as mock_ctor:
+            AsyncAzureOpenAIClient()
+
+        _, call_kwargs = mock_ctor.call_args
+        assert call_kwargs["azure_endpoint"] == "https://legacy.example.com"
+        assert call_kwargs["api_key"] == "legacy-key"
+        assert call_kwargs["api_version"] == "2024-01-01-preview"
+
+
+# ---------------------------------------------------------------------------
 # Static / pure-logic tests
 # ---------------------------------------------------------------------------
 
@@ -863,6 +902,31 @@ class TestParse:
         assert result is expected
         assert mock_inner.beta.chat.completions.parse.await_count == 2
 
+    @pytest.mark.asyncio
+    async def test_include_usage_returns_parsed_and_usage_tuple(self, client_and_mock):
+        client, mock_inner = client_and_mock
+        expected = _Schema(value="hello")
+        usage = MagicMock()
+        response = _parse_response(_parse_choice(parsed=expected))
+        response.usage = usage
+        mock_inner.beta.chat.completions.parse.return_value = response
+
+        result = await client.parse("gpt-4o", [], _Schema, include_usage=True)
+
+        assert result == (expected, usage)
+
+    @pytest.mark.asyncio
+    async def test_include_usage_false_returns_parsed_only(self, client_and_mock):
+        client, mock_inner = client_and_mock
+        expected = _Schema(value="hello")
+        response = _parse_response(_parse_choice(parsed=expected))
+        response.usage = MagicMock()
+        mock_inner.beta.chat.completions.parse.return_value = response
+
+        result = await client.parse("gpt-4o", [], _Schema)
+
+        assert result is expected
+
 
 # ---------------------------------------------------------------------------
 # batch_parse()
@@ -933,3 +997,20 @@ class TestBatchParse:
 
         assert isinstance(results[0], ContentFilterError)
         assert results[1] is ok
+
+    @pytest.mark.asyncio
+    async def test_include_usage_returns_tuples(self, client_and_mock):
+        client, mock_inner = client_and_mock
+        item = _Schema(value="ok")
+        usage = MagicMock()
+        response = _parse_response(_parse_choice(parsed=item))
+        response.usage = usage
+        mock_inner.beta.chat.completions.parse.return_value = response
+
+        results = await client.batch_parse(
+            [{"deployment": "gpt-4o", "messages": []}],
+            response_format=_Schema,
+            include_usage=True,
+        )
+
+        assert results == [(item, usage)]

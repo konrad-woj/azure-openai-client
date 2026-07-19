@@ -1,12 +1,12 @@
 [project]
 name = "azure-openai-client"
-version = "0.1.0"
+version = "0.1.1"
 description = "LLM client with extensive error handling and retry logic for robust interactions with Azure OpenAI services."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 dependencies = [
     "logger",
-    "openai>=2.30.0",
+    "openai>=2.30.0,<3.0.0",
 ]
 
 [project.optional-dependencies]
