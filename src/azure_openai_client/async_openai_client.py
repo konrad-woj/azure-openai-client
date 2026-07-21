@@ -28,10 +28,15 @@ Usage (context manager — recommended for services):
         result = await client.chat(deployment="gpt-4.1", messages=[...])
 
 Configuration (environment variables):
-    AZURE_ENDPOINT         — Azure OpenAI endpoint URL (required)
-    OPENAI_API_KEY         — Azure OpenAI API key (required)
-    OPENAI_API_VERSION     — API version, e.g. "2025-01-01-preview" (required)
-    DOMAIN_SYSTEM_PROMPT   — System prompt prepended to every request (optional)
+    AZURE_OPENAI_ENDPOINT      — Azure OpenAI endpoint URL (required)
+    AZURE_OPENAI_API_KEY      — Azure OpenAI API key (required)
+    AZURE_OPENAI_API_VERSION  — API version, e.g. "2025-01-01-preview" (required)
+    DOMAIN_SYSTEM_PROMPT      — System prompt prepended to every request (optional)
+
+    Deprecated fallbacks (used when the AZURE_OPENAI_* variables above are unset):
+    AZURE_ENDPOINT         — legacy alias for AZURE_OPENAI_ENDPOINT
+    OPENAI_API_KEY         — legacy alias for AZURE_OPENAI_API_KEY
+    OPENAI_API_VERSION     — legacy alias for AZURE_OPENAI_API_VERSION
 """
 
 from __future__ import annotations
@@ -40,7 +45,7 @@ import asyncio
 import contextlib
 import os
 import random
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar, overload
 
 from logger import get_logger
 from openai import (
@@ -53,6 +58,7 @@ from openai import (
     RateLimitError,
 )
 from openai.types.chat import ChatCompletion
+from openai.types.completion_usage import CompletionUsage
 from pydantic import BaseModel
 
 from azure_openai_client.exceptions import (
@@ -129,9 +135,10 @@ class AsyncAzureOpenAIClient:
             domain_system_prompt if domain_system_prompt is not None else os.environ.get("DOMAIN_SYSTEM_PROMPT", "")
         )
         self._client = AsyncAzureOpenAI(
-            azure_endpoint=os.environ.get("AZURE_ENDPOINT", ""),
-            api_key=os.environ.get("OPENAI_API_KEY", ""),
-            api_version=os.environ.get("OPENAI_API_VERSION", ""),
+            # TODO: remove the legacy fallbacks once all dependents are migrated.
+            azure_endpoint=os.environ.get("AZURE_OPENAI_ENDPOINT") or os.environ.get("AZURE_ENDPOINT", ""),
+            api_key=os.environ.get("AZURE_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY", ""),
+            api_version=os.environ.get("AZURE_OPENAI_API_VERSION") or os.environ.get("OPENAI_API_VERSION", ""),
             max_retries=0,  # Retries are handled manually
             timeout=timeout,
         )
@@ -214,24 +221,51 @@ class AsyncAzureOpenAIClient:
         # TODO: Add token cost aggregation.
         return list(await asyncio.gather(*tasks, return_exceptions=True))
 
+    @overload
     async def parse(
         self,
         deployment: str,
         messages: list[dict[str, Any]],
         response_format: type[T],
+        *,
+        include_usage: Literal[False] = False,
         **kwargs: Any,
-    ) -> T:
+    ) -> T: ...
+
+    @overload
+    async def parse(
+        self,
+        deployment: str,
+        messages: list[dict[str, Any]],
+        response_format: type[T],
+        *,
+        include_usage: Literal[True],
+        **kwargs: Any,
+    ) -> tuple[T, CompletionUsage | None]: ...
+
+    async def parse(
+        self,
+        deployment: str,
+        messages: list[dict[str, Any]],
+        response_format: type[T],
+        *,
+        include_usage: bool = False,
+        **kwargs: Any,
+    ) -> T | tuple[T, CompletionUsage | None]:
         """Structured output call — returns a validated Pydantic instance.
 
         Args:
             deployment: Azure OpenAI deployment name.
             messages: Conversation messages.
             response_format: Pydantic model class that defines the expected schema.
+            include_usage: When True, returns a ``(parsed, usage)`` tuple instead of just
+                the parsed instance.
             **kwargs: Additional parameters forwarded to the API
                       (e.g. ``temperature``, ``max_completion_tokens``, ``seed``).
 
         Returns:
-            A validated instance of ``response_format``.
+            A validated instance of ``response_format``, or a ``(parsed, usage)`` tuple
+            when ``include_usage`` is True.
 
         Raises:
             MalformedResponseError: Azure returned a non-JSON response (e.g. HTML error page).
@@ -255,7 +289,8 @@ class AsyncAzureOpenAIClient:
 
             if not self._is_length_truncated(chat):
                 self._check_parse_result(chat.choices[0])
-                return chat.choices[0].message.parsed
+                parsed = chat.choices[0].message.parsed
+                return (parsed, chat.usage) if include_usage else parsed
 
             current_temperature = self._handle_length_truncation(kwargs, current_temperature, attempt, deployment)
 
@@ -263,31 +298,55 @@ class AsyncAzureOpenAIClient:
             "Unreachable: max-tokens retry loop exhausted without returning or raising"
         )
 
+    @overload
     async def batch_parse(
         self,
         requests: list[ParseRequest],
         response_format: type[T],
-    ) -> list[T | BaseException]:
+        *,
+        include_usage: Literal[False] = False,
+    ) -> list[T | BaseException]: ...
+
+    @overload
+    async def batch_parse(
+        self,
+        requests: list[ParseRequest],
+        response_format: type[T],
+        *,
+        include_usage: Literal[True],
+    ) -> list[tuple[T, CompletionUsage | None] | BaseException]: ...
+
+    async def batch_parse(
+        self,
+        requests: list[ParseRequest],
+        response_format: type[T],
+        *,
+        include_usage: bool = False,
+    ) -> list[T | BaseException] | list[tuple[T, CompletionUsage | None] | BaseException]:
         """Run many structured parse calls concurrently, preserving input order.
 
         Args:
             requests: List of dicts with required ``deployment`` and ``messages`` keys;
                       all other keys forwarded as kwargs to :meth:`parse`.
             response_format: Pydantic model class shared by all requests.
+            include_usage: When True, each result is a ``(parsed, usage)`` tuple instead
+                of just the parsed instance.
 
         Returns:
-            List of ``response_format`` instances or exceptions, in input order.
+            List of ``response_format`` instances (or ``(parsed, usage)`` tuples when
+            ``include_usage`` is True) or exceptions, in input order.
         """
         tasks = [
             self.parse(
                 deployment=r["deployment"],
                 messages=r["messages"],
                 response_format=response_format,
+                include_usage=include_usage,
                 **{k: v for k, v in r.items() if k not in ("deployment", "messages")},
             )
             for r in requests
         ]
-        return list(await asyncio.gather(*tasks, return_exceptions=True))
+        return list(await asyncio.gather(*tasks, return_exceptions=True))  # type: ignore[return-value]
 
     async def embed(self, text: str, deployment: str) -> list[float]:
         """Return the embedding vector for *text*.

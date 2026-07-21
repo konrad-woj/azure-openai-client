@@ -195,6 +195,26 @@ class TestAdapterInLangGraph:
         assert isinstance(result, Sentiment)
         assert result.label == "positive"
 
+    async def test_structured_output_populates_usage_metadata(self, adapter, inner_mock):
+        """The AIMessage produced for structured output carries usage_metadata (for cost tracking)."""
+
+        class Sentiment(BaseModel):
+            label: str
+
+        parse_result = _make_parse_result(parsed=Sentiment(label="positive"))
+        parse_result.usage = MagicMock(prompt_tokens=20, completion_tokens=4, total_tokens=24)
+        parse_result.usage.prompt_tokens_details.cached_tokens = 8
+        inner_mock.beta.chat.completions.parse.return_value = parse_result
+
+        result = await adapter._agenerate([HumanMessage("Great product!")], response_format=Sentiment)
+
+        ai_message = result.generations[0].message
+        assert ai_message.usage_metadata is not None
+        assert ai_message.usage_metadata["input_tokens"] == 20
+        assert ai_message.usage_metadata["output_tokens"] == 4
+        assert ai_message.usage_metadata["total_tokens"] == 24
+        assert ai_message.usage_metadata["input_token_details"]["cache_read"] == 8
+
     async def test_content_filter_error_propagates_through_graph(self, adapter, inner_mock):
         """Azure's nested content_filter error becomes ContentFilterError with filter results attached."""
         inner_mock.chat.completions.create.side_effect = _make_content_filter_bad_request()
