@@ -27,6 +27,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 from openai import APIConnectionError, BadRequestError
+from openai.types.completion_usage import CompletionTokensDetails, CompletionUsage, PromptTokensDetails
 from pydantic import BaseModel
 
 from azure_openai_client.async_openai_client import AsyncAzureOpenAIClient
@@ -35,7 +36,7 @@ from azure_openai_client.exceptions import (
     MaxTokensExceededError,
     ModelRefusalError,
 )
-from azure_openai_client.langchain_adapter import AzureOpenAILangChainAdapter
+from azure_openai_client.langchain_adapter import AzureOpenAILangChainAdapter, _usage_to_metadata
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -66,13 +67,15 @@ def _make_completion(
     return completion
 
 
-def _make_parse_result(finish_reason: str = "stop", parsed=None, refusal: str | None = None) -> MagicMock:
+def _make_parse_result(
+    finish_reason: str = "stop", parsed=None, refusal: str | None = None, usage: MagicMock | None = None
+) -> MagicMock:
     result = MagicMock()
     choice = MagicMock(finish_reason=finish_reason)
     choice.message.parsed = parsed
     choice.message.refusal = refusal
     result.choices = [choice]
-    result.usage = None
+    result.usage = usage
     return result
 
 
@@ -126,6 +129,45 @@ def adapter(real_client: AsyncAzureOpenAIClient) -> AzureOpenAILangChainAdapter:
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
+
+class TestUsageToMetadataContract:
+    """Exercises _usage_to_metadata with real openai SDK objects instead of MagicMock.
+
+    A MagicMock accepts any attribute name, so it can't catch a future openai SDK version
+    renaming or dropping a token-breakdown field the way these real Pydantic instances can.
+    """
+
+    def test_fully_populated_usage_maps_every_currently_supported_field(self):
+        usage = CompletionUsage(
+            prompt_tokens=100,
+            completion_tokens=220,
+            total_tokens=320,
+            prompt_tokens_details=PromptTokensDetails(cached_tokens=80),
+            completion_tokens_details=CompletionTokensDetails(reasoning_tokens=200),
+        )
+
+        assert _usage_to_metadata(usage) == {
+            "input_tokens": 100,
+            "output_tokens": 220,
+            "total_tokens": 320,
+            "input_token_details": {"cache_read": 80},
+            "output_token_details": {"reasoning": 200},
+        }
+
+    def test_usage_without_details_omits_breakdown_keys(self):
+        """Real CompletionUsage responses may omit *_tokens_details entirely; no breakdown key
+        should be added in that case."""
+        usage = CompletionUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+
+        assert _usage_to_metadata(usage) == {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15,
+        }
+
+    def test_none_usage_returns_none(self):
+        assert _usage_to_metadata(None) is None
 
 
 class TestAdapterInLangGraph:
@@ -214,6 +256,49 @@ class TestAdapterInLangGraph:
         assert ai_message.usage_metadata["output_tokens"] == 4
         assert ai_message.usage_metadata["total_tokens"] == 24
         assert ai_message.usage_metadata["input_token_details"]["cache_read"] == 8
+
+    async def test_structured_output_populates_reasoning_tokens(self, adapter, inner_mock):
+        """usage_metadata must surface completion_tokens_details.reasoning_tokens (e.g. o-series/GPT-5 models)."""
+
+        class Sentiment(BaseModel):
+            label: str
+
+        parse_result = _make_parse_result(parsed=Sentiment(label="positive"))
+        parse_result.usage = MagicMock(prompt_tokens=100, completion_tokens=220, total_tokens=320)
+        parse_result.usage.prompt_tokens_details.cached_tokens = None
+        parse_result.usage.completion_tokens_details.reasoning_tokens = 200
+        inner_mock.beta.chat.completions.parse.return_value = parse_result
+
+        result = await adapter._agenerate([HumanMessage("Great product!")], response_format=Sentiment)
+
+        ai_message = result.generations[0].message
+        assert "input_token_details" not in ai_message.usage_metadata
+        assert ai_message.usage_metadata["output_token_details"]["reasoning"] == 200
+
+    async def test_structured_output_with_bound_include_usage_kwarg_does_not_raise(self, adapter, inner_mock):
+        """A caller-bound 'include_usage' kwarg must not collide with the internal include_usage=True call."""
+
+        class Sentiment(BaseModel):
+            label: str
+
+        inner_mock.beta.chat.completions.parse.return_value = _make_parse_result(parsed=Sentiment(label="positive"))
+
+        bound = adapter.bind(include_usage=True)
+        result = await bound.with_structured_output(Sentiment).ainvoke([HumanMessage("Great product!")])
+
+        assert isinstance(result, Sentiment)
+        assert result.label == "positive"
+
+    async def test_plain_chat_with_bound_include_usage_kwarg_does_not_leak_to_api_call(self, adapter, inner_mock):
+        """A caller-bound 'include_usage' kwarg must be stripped before client.chat(), not just before parse() —
+        client.chat() forwards **kwargs straight to the Azure API, which rejects an unknown parameter."""
+        inner_mock.chat.completions.create.return_value = _make_completion("Hello from Azure!")
+
+        bound = adapter.bind(include_usage=True)
+        result = await bound.ainvoke([HumanMessage("hi")])
+
+        assert result.content == "Hello from Azure!"
+        assert "include_usage" not in inner_mock.chat.completions.create.call_args.kwargs
 
     async def test_content_filter_error_propagates_through_graph(self, adapter, inner_mock):
         """Azure's nested content_filter error becomes ContentFilterError with filter results attached."""

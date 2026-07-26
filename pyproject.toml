@@ -1,6 +1,6 @@
 [project]
 name = "azure-openai-client"
-version = "0.1.1"
+version = "0.1.2"
 description = "LLM client with extensive error handling and retry logic for robust interactions with Azure OpenAI services."
 readme = "README.md"
 requires-python = ">=3.13"
@@ -11,18 +11,21 @@ dependencies = [
 
 [project.optional-dependencies]
 langgraph = [
-    "langchain-core>=0.3.0",
-    "langgraph>=0.2.0",
+    "langchain-core>=0.3.0,<2.0.0",
+    "langgraph>=0.2.0,<2.0.0",
+]
+foundry = [
+    "azure-identity>=1.19.0,<2.0.0",
 ]
 
 [dependency-groups]
 dev = [
-    "pyright>=1.1.0",
-    "pytest>=8.3.5",
-    "pytest-asyncio>=0.25.0",
-    "taskipy>=1.14.0",
-    "langchain-core>=0.3.0",
-    "langgraph>=0.2.0",
+    "pytest>=8.3.5,<10.0.0",
+    "pytest-asyncio>=0.25.0,<2.0.0",
+    "taskipy>=1.14.0,<2.0.0",
+    "langchain-core>=0.3.0,<2.0.0",
+    "langgraph>=0.2.0,<2.0.0",
+    "azure-identity>=1.19.0,<2.0.0",
 ]
 
 [build-system]
@@ -50,7 +53,7 @@ venvPath = "."
 venv = ".venv"
 
 [tool.taskipy.tasks]
-precommits = { cmd = "uvx ruff format . && uvx ruff check . --fix --unsafe-fixes && uv run pyright .", help = "Lint, format and typecheck Python codebase" }
+precommits = { cmd = "uvx ruff format . && uvx ruff check . --fix --unsafe-fixes && uvx pyright .", help = "Lint, format and typecheck Python codebase" }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

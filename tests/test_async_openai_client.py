@@ -77,6 +77,95 @@ class TestEnvVarConfiguration:
         assert call_kwargs["api_key"] == "legacy-key"
         assert call_kwargs["api_version"] == "2024-01-01-preview"
 
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "https://my-llama-deployment.eastus.models.ai.azure.com",
+            "https://my-cohere-deployment.eastus.inference.ai.azure.com",
+        ],
+    )
+    def test_foundry_serverless_endpoint_uses_async_openai(self, monkeypatch, endpoint):
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", endpoint)
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "inference-key")
+        monkeypatch.delenv("AZURE_OPENAI_API_VERSION", raising=False)
+
+        with patch("azure_openai_client.async_openai_client.AsyncOpenAI") as mock_ctor:
+            client = AsyncAzureOpenAIClient()
+
+        _, call_kwargs = mock_ctor.call_args
+        assert call_kwargs["base_url"] == endpoint + "/v1"
+        assert call_kwargs["api_key"] == "inference-key"
+        assert client._is_foundry is True
+
+    def test_non_foundry_endpoint_uses_async_azure_openai(self, monkeypatch):
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-resource.openai.azure.com")
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "api-key")
+        monkeypatch.setenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview")
+
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI") as mock_ctor:
+            client = AsyncAzureOpenAIClient()
+
+        assert mock_ctor.called
+        assert client._is_foundry is False
+
+    def test_aad_auth_uses_bearer_token_provider_instead_of_api_key(self, monkeypatch):
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-resource.openai.azure.com")
+        monkeypatch.setenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview")
+        monkeypatch.setenv("AZURE_USE_AAD", "true")
+        monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+
+        with (
+            patch("azure.identity.aio.DefaultAzureCredential") as mock_credential,
+            patch("azure.identity.aio.get_bearer_token_provider", return_value="token-provider") as mock_provider,
+            patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI") as mock_ctor,
+        ):
+            client = AsyncAzureOpenAIClient()
+
+        mock_provider.assert_called_once_with(
+            mock_credential.return_value, "https://cognitiveservices.azure.com/.default"
+        )
+        _, call_kwargs = mock_ctor.call_args
+        assert call_kwargs["azure_ad_token_provider"] == "token-provider"
+        assert "api_key" not in call_kwargs
+        assert client._is_foundry is False
+        assert client._credential is mock_credential.return_value
+
+    @pytest.mark.asyncio
+    async def test_close_also_closes_aad_credential(self, monkeypatch):
+        """The AAD credential's async session must be released alongside the HTTP client, or it leaks."""
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-resource.openai.azure.com")
+        monkeypatch.setenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview")
+        monkeypatch.setenv("AZURE_USE_AAD", "true")
+        monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+
+        with (
+            patch("azure.identity.aio.DefaultAzureCredential") as mock_credential_ctor,
+            patch("azure.identity.aio.get_bearer_token_provider", return_value="token-provider"),
+            patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI") as mock_ctor,
+        ):
+            mock_credential_ctor.return_value.close = AsyncMock()
+            mock_ctor.return_value.close = AsyncMock()
+            client = AsyncAzureOpenAIClient()
+            await client.close()
+
+        mock_ctor.return_value.close.assert_awaited_once()
+        mock_credential_ctor.return_value.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_close_without_aad_does_not_touch_credential(self, monkeypatch):
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-resource.openai.azure.com")
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "api-key")
+        monkeypatch.setenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview")
+        monkeypatch.delenv("AZURE_USE_AAD", raising=False)
+
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI") as mock_ctor:
+            mock_ctor.return_value.close = AsyncMock()
+            client = AsyncAzureOpenAIClient()
+            assert client._credential is None
+            await client.close()
+
+        mock_ctor.return_value.close.assert_awaited_once()
+
 
 # ---------------------------------------------------------------------------
 # Static / pure-logic tests
@@ -613,6 +702,40 @@ class TestEmbed:
         mock_sem.__aenter__.assert_awaited_once()
 
 
+class TestBatchEmbed:
+    @pytest.mark.asyncio
+    async def test_returns_vectors_in_input_order_regardless_of_response_order(self, client_and_mock):
+        """The API may return embeddings out of order; batch_embed must re-sort by .index."""
+        client, mock_inner = client_and_mock
+        mock_inner.embeddings = MagicMock()
+        mock_inner.embeddings.create = AsyncMock(
+            return_value=MagicMock(
+                data=[
+                    MagicMock(index=1, embedding=[0.2]),
+                    MagicMock(index=0, embedding=[0.1]),
+                ]
+            )
+        )
+
+        result = await client.batch_embed(["first", "second"], deployment="text-embedding-3-small")
+
+        assert result == [[0.1], [0.2]]
+        mock_inner.embeddings.create.assert_awaited_once_with(input=["first", "second"], model="text-embedding-3-small")
+
+
+class TestParseFoundryGuard:
+    @pytest.mark.asyncio
+    async def test_parse_raises_not_implemented_on_foundry_serverless(self, monkeypatch):
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-llama.eastus.models.ai.azure.com")
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "inference-key")
+
+        with patch("azure_openai_client.async_openai_client.AsyncOpenAI"):
+            client = AsyncAzureOpenAIClient()
+
+        with pytest.raises(NotImplementedError):
+            await client.parse("some-deployment", [], _Schema)
+
+
 # ---------------------------------------------------------------------------
 # TestRateLimitDelay — additional edge case
 # ---------------------------------------------------------------------------
@@ -1014,3 +1137,16 @@ class TestBatchParse:
         )
 
         assert results == [(item, usage)]
+
+    @pytest.mark.asyncio
+    async def test_per_request_include_usage_key_does_not_collide_with_batch_flag(self, client_and_mock):
+        """A stray 'include_usage' key inside a request dict must not raise a duplicate-kwarg TypeError."""
+        client, mock_inner = client_and_mock
+        mock_inner.beta.chat.completions.parse.return_value = _parse_response(_parse_choice())
+
+        results = await client.batch_parse(
+            [{"deployment": "gpt-4o", "messages": [], "include_usage": True}],
+            response_format=_Schema,
+        )
+
+        assert results[0] == _Schema(value="ok")
