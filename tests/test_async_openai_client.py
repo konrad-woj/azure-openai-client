@@ -128,6 +128,43 @@ class TestEnvVarConfiguration:
         assert call_kwargs["azure_ad_token_provider"] == "token-provider"
         assert "api_key" not in call_kwargs
         assert client._is_foundry is False
+        assert client._credential is mock_credential.return_value
+
+    @pytest.mark.asyncio
+    async def test_close_also_closes_aad_credential(self, monkeypatch):
+        """The AAD credential's async session must be released alongside the HTTP client, or it leaks."""
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-resource.openai.azure.com")
+        monkeypatch.setenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview")
+        monkeypatch.setenv("AZURE_USE_AAD", "true")
+        monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+
+        with (
+            patch("azure.identity.aio.DefaultAzureCredential") as mock_credential_ctor,
+            patch("azure.identity.aio.get_bearer_token_provider", return_value="token-provider"),
+            patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI") as mock_ctor,
+        ):
+            mock_credential_ctor.return_value.close = AsyncMock()
+            mock_ctor.return_value.close = AsyncMock()
+            client = AsyncAzureOpenAIClient()
+            await client.close()
+
+        mock_ctor.return_value.close.assert_awaited_once()
+        mock_credential_ctor.return_value.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_close_without_aad_does_not_touch_credential(self, monkeypatch):
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-resource.openai.azure.com")
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "api-key")
+        monkeypatch.setenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview")
+        monkeypatch.delenv("AZURE_USE_AAD", raising=False)
+
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI") as mock_ctor:
+            mock_ctor.return_value.close = AsyncMock()
+            client = AsyncAzureOpenAIClient()
+            assert client._credential is None
+            await client.close()
+
+        mock_ctor.return_value.close.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

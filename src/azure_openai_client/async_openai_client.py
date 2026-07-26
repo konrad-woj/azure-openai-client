@@ -40,7 +40,7 @@ Configuration (environment variables):
     OPENAI_API_VERSION     — legacy alias for AZURE_OPENAI_API_VERSION
 
 Foundry Serverless auto-detection:
-    When the endpoint contains ".models.ai.azure.com" or ".inference.ai.azure.com"
+    When the endpoint's host ends with ".models.ai.azure.com" or ".inference.ai.azure.com"
     the client automatically switches to AsyncOpenAI with Bearer auth and no api_version.
     parse() is not supported on Foundry Serverless endpoints.
 """
@@ -51,7 +51,7 @@ import asyncio
 import contextlib
 import os
 import random
-from typing import Any, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from logger import get_logger
 from openai import (
@@ -75,6 +75,9 @@ from azure_openai_client.exceptions import (
     ModelRefusalError,
 )
 from azure_openai_client.models import ChatRequest, ParseRequest
+
+if TYPE_CHECKING:
+    from azure.identity.aio import DefaultAzureCredential
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -141,23 +144,27 @@ class AsyncAzureOpenAIClient:
         self._domain_system_prompt: str = (
             domain_system_prompt if domain_system_prompt is not None else os.environ.get("DOMAIN_SYSTEM_PROMPT", "")
         )
-        self._client, self._is_foundry = self._build_client(timeout)
+        self._client, self._is_foundry, self._credential = self._build_client(timeout)
 
     @staticmethod
-    def _build_client(timeout: float) -> tuple[AsyncAzureOpenAI | AsyncOpenAI, bool]:
+    def _build_client(
+        timeout: float,
+    ) -> tuple[AsyncAzureOpenAI | AsyncOpenAI, bool, DefaultAzureCredential | None]:
         """Construct the underlying OpenAI HTTP client based on the configured endpoint.
 
-        Returns a (client, is_foundry) tuple where is_foundry is True when the endpoint
-        is a Foundry Serverless URL and AsyncOpenAI is used instead of AsyncAzureOpenAI.
+        Returns a (client, is_foundry, credential) tuple where is_foundry is True when the
+        endpoint is a Foundry Serverless URL and AsyncOpenAI is used instead of
+        AsyncAzureOpenAI, and credential is the AAD credential to close alongside the client
+        (None unless AAD auth is in use).
         """
         # TODO: remove the legacy fallbacks once all dependents are migrated.
         endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT") or os.environ.get("AZURE_ENDPOINT", "")
         api_key = os.environ.get("AZURE_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
         api_version = os.environ.get("AZURE_OPENAI_API_VERSION") or os.environ.get("OPENAI_API_VERSION", "")
 
-        if ".models.ai.azure.com" in endpoint or ".inference.ai.azure.com" in endpoint:
+        if endpoint.rstrip("/").endswith((".models.ai.azure.com", ".inference.ai.azure.com")):
             base_url = endpoint.rstrip("/") + "/v1"
-            return AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=timeout), True
+            return AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=timeout), True, None
 
         if os.environ.get("AZURE_USE_AAD", "").lower() == "true":
             from azure.identity.aio import (  # type: ignore[import-untyped]
@@ -165,9 +172,8 @@ class AsyncAzureOpenAIClient:
                 get_bearer_token_provider,
             )
 
-            token_provider = get_bearer_token_provider(
-                DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default"
-            )
+            credential = DefaultAzureCredential()
+            token_provider = get_bearer_token_provider(credential, "https://cognitiveservices.azure.com/.default")
             return (
                 AsyncAzureOpenAI(
                     azure_endpoint=endpoint,
@@ -177,6 +183,7 @@ class AsyncAzureOpenAIClient:
                     timeout=timeout,
                 ),
                 False,
+                credential,
             )
 
         return (
@@ -188,6 +195,7 @@ class AsyncAzureOpenAIClient:
                 timeout=timeout,
             ),
             False,
+            None,
         )
 
     def _prepend_domain_system_prompt(
@@ -439,6 +447,8 @@ class AsyncAzureOpenAIClient:
 
     async def close(self) -> None:
         await self._client.close()
+        if self._credential is not None:
+            await self._credential.close()
 
     async def __aenter__(self) -> AsyncAzureOpenAIClient:
         return self
