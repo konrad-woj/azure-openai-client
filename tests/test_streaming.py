@@ -183,6 +183,31 @@ class TestStreamChat:
         assert call_count == 2
         assert received[0].choices[0].delta.content == "recovered"
 
+    async def test_mid_stream_error_propagates_without_retry(self, real_client, inner_mock):
+        """Once streaming has started (>=1 chunk yielded), a connection error must propagate
+        immediately — retrying would re-run the whole prompt and duplicate already-yielded tokens."""
+
+        async def _gen():
+            yield _chunk("partial")
+            raise APIConnectionError(request=MagicMock())
+
+        call_count = 0
+
+        async def _create_side_effect(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            return _gen()
+
+        inner_mock.chat.completions.create = _create_side_effect
+
+        received = []
+        with pytest.raises(APIConnectionError):
+            async for ch in real_client.stream_chat("gpt-4.1", [{"role": "user", "content": "hi"}]):
+                received.append(ch)
+
+        assert call_count == 1
+        assert len(received) == 1
+
     async def test_content_filter_raised_after_chunks(self, real_client, inner_mock):
         """ContentFilterError is raised after all chunks are consumed."""
         chunks = [_chunk("partial"), _chunk("", finish_reason="content_filter")]
@@ -267,6 +292,29 @@ class TestAdapterAstream:
         assert len(tc_chunks) == 2
         assert tc_chunks[0].message.tool_call_chunks[0]["name"] == "get_weather"
         assert tc_chunks[1].message.tool_call_chunks[0]["args"] == '"Warsaw"}'
+
+    async def test_interleaved_multi_tool_call_deltas_keep_distinct_indices(self, adapter, inner_mock):
+        """A model can stream fragments of two different tool calls interleaved in the same
+        response — each tool_call_chunk must keep its own index rather than merging or
+        overwriting the other."""
+        chunks = [
+            _tool_chunk(0, "call_1", "get_weather", '{"city": "Warsaw"}'),
+            _tool_chunk(1, "call_2", "get_time", '{"tz": "CET"}'),
+            _chunk("", finish_reason="tool_calls"),
+        ]
+        _mock_create_stream(inner_mock, chunks)
+
+        received = []
+        async for gen_chunk in adapter._astream([HumanMessage("weather and time?")]):
+            received.append(gen_chunk)
+
+        tc_chunks = [c for c in received if c.message.tool_call_chunks]
+        assert len(tc_chunks) == 2
+        first, second = tc_chunks[0].message.tool_call_chunks[0], tc_chunks[1].message.tool_call_chunks[0]
+        assert first["index"] == 0
+        assert first["name"] == "get_weather"
+        assert second["index"] == 1
+        assert second["name"] == "get_time"
 
     async def test_streaming_via_adapter_astream(self, adapter, inner_mock):
         """adapter.astream() yields AIMessageChunk objects; concatenated content is correct."""
