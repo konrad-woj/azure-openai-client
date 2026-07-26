@@ -24,6 +24,7 @@ pytest.importorskip("langgraph", reason="install with: uv sync --extra langgraph
 
 from langchain_core.messages import HumanMessage
 from openai import APIConnectionError
+from openai.types.completion_usage import CompletionUsage
 
 from azure_openai_client.async_openai_client import AsyncAzureOpenAIClient
 from azure_openai_client.exceptions import ContentFilterError, MaxTokensExceededError
@@ -38,6 +39,7 @@ def _chunk(content: str = "", finish_reason: str | None = None) -> MagicMock:
     """Minimal ChatCompletionChunk mock."""
     c = MagicMock()
     c.id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
+    c.usage = None
     choice = MagicMock()
     choice.finish_reason = finish_reason
     choice.delta.content = content
@@ -49,6 +51,7 @@ def _chunk(content: str = "", finish_reason: str | None = None) -> MagicMock:
 def _tool_chunk(index: int, call_id: str | None, name: str | None, args_fragment: str) -> MagicMock:
     """Chunk with a tool-call delta."""
     c = MagicMock()
+    c.usage = None
     c.choices = [MagicMock()]
     c.choices[0].finish_reason = None
     c.choices[0].delta.content = None
@@ -58,6 +61,18 @@ def _tool_chunk(index: int, call_id: str | None, name: str | None, args_fragment
     tc.function.name = name
     tc.function.arguments = args_fragment
     c.choices[0].delta.tool_calls = [tc]
+    return c
+
+
+def _usage_chunk(prompt_tokens: int, completion_tokens: int, total_tokens: int) -> MagicMock:
+    """Final chunk of a stream_options={"include_usage": True} stream: empty choices, populated usage."""
+    c = MagicMock()
+    c.choices = []
+    c.usage = CompletionUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+    )
     return c
 
 
@@ -212,6 +227,27 @@ class TestAdapterAstream:
         assert len(received) == 3
         assert received[0].message.content == "Hello"
         assert received[1].message.content == " stream"
+
+    async def test_usage_chunk_surfaces_usage_metadata_instead_of_being_dropped(self, adapter, inner_mock):
+        """The stream_options={"include_usage": True} final chunk (empty choices, populated usage)
+        must not be silently discarded — it should produce a chunk carrying usage_metadata."""
+        chunks = [
+            _chunk("Hello"),
+            _chunk("", finish_reason="stop"),
+            _usage_chunk(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        ]
+        _mock_create_stream(inner_mock, chunks)
+
+        received = []
+        async for gen_chunk in adapter._astream([HumanMessage("hi")], stream_options={"include_usage": True}):
+            received.append(gen_chunk)
+
+        assert len(received) == 3
+        usage_metadata = received[-1].message.usage_metadata
+        assert usage_metadata is not None
+        assert usage_metadata["input_tokens"] == 10
+        assert usage_metadata["output_tokens"] == 5
+        assert usage_metadata["total_tokens"] == 15
 
     async def test_tool_call_deltas_forwarded(self, adapter, inner_mock):
         """Tool-call fragments in delta are forwarded as tool_call_chunks."""

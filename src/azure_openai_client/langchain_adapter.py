@@ -309,13 +309,17 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
             kwargs["response_format"] = response_format
 
         async for chunk in self.client.stream_chat(self.deployment, openai_messages, **kwargs):
-            if not chunk.choices:
+            # The final chunk of a stream_options={"include_usage": True} stream carries usage
+            # with an empty choices list — surface it instead of dropping it on the floor.
+            usage_metadata = _usage_to_metadata(chunk.usage) if chunk.usage else None
+            if not chunk.choices and usage_metadata is None:
                 continue
-            delta = chunk.choices[0].delta
-            content = delta.content or ""
+
+            delta = chunk.choices[0].delta if chunk.choices else None
+            content = (delta.content or "") if delta else ""
 
             tool_call_chunks: list[ToolCallChunk] = []
-            if delta.tool_calls:
+            if delta and delta.tool_calls:
                 for tc in delta.tool_calls:
                     tool_call_chunks.append(
                         {
@@ -327,7 +331,11 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
                         }
                     )
 
-            gen_chunk = ChatGenerationChunk(message=AIMessageChunk(content=content, tool_call_chunks=tool_call_chunks))
+            gen_chunk = ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content=content, tool_call_chunks=tool_call_chunks, usage_metadata=usage_metadata
+                )
+            )
             if run_manager:
                 await run_manager.on_llm_new_token(content, chunk=gen_chunk)
             yield gen_chunk
