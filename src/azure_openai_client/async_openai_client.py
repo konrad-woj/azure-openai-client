@@ -51,6 +51,7 @@ import asyncio
 import contextlib
 import os
 import random
+from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from logger import get_logger
@@ -64,7 +65,7 @@ from openai import (
     BadRequestError,
     RateLimitError,
 )
-from openai.types.chat import ChatCompletion
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.completion_usage import CompletionUsage
 from pydantic import BaseModel
 
@@ -254,6 +255,70 @@ class AsyncAzureOpenAIClient:
         raise RuntimeError(  # pragma: no cover
             "Unreachable: max-tokens retry loop exhausted without returning or raising"
         )
+
+    async def stream_chat(
+        self,
+        deployment: str,
+        messages: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> AsyncGenerator[ChatCompletionChunk]:
+        """Stream chat completion tokens as they arrive.
+
+        The semaphore is acquired before the first chunk and released after the
+        last one, so concurrent-stream count is bounded by ``max_concurrency``.
+        Transient errors on the initial connection are retried using the same
+        policy as :meth:`chat`; errors that occur mid-stream propagate immediately.
+
+        Unlike :meth:`chat`, there is no max-tokens temperature retry — the caller
+        has already started consuming tokens, so restarting would produce
+        duplicates. :exc:`MaxTokensExceededError` and :exc:`ContentFilterError`
+        are raised *after* all chunks have been yielded, based on the
+        ``finish_reason`` of the final chunk.
+
+        Args:
+            deployment: Azure OpenAI deployment name.
+            messages: Conversation messages.
+            **kwargs: Additional parameters forwarded to the API
+                      (e.g. ``temperature``, ``max_completion_tokens``, ``stop``).
+
+        Yields:
+            :class:`~openai.types.chat.ChatCompletionChunk` objects as they arrive.
+
+        Raises:
+            ContentFilterError: Azure content filter blocked the response
+                (raised after all chunks are consumed).
+            MaxTokensExceededError: Output was truncated (raised after all chunks
+                are consumed).
+        """
+        messages = self._prepend_domain_system_prompt(messages)
+
+        async with self._semaphore:
+            stream = await self._with_retry(
+                self._client.chat.completions.create,
+                model=deployment,
+                messages=messages,
+                stream=True,
+                **kwargs,
+            )
+            finish_reason: str | None = None
+            async for chunk in stream:
+                if chunk.choices:
+                    fr = chunk.choices[0].finish_reason
+                    if fr:
+                        finish_reason = fr
+                yield chunk
+
+        if finish_reason == "content_filter":
+            log.warning("content_filter_blocked", deployment=deployment)
+            raise ContentFilterError(None)
+        if finish_reason == "length":
+            max_tokens = kwargs.get("max_tokens") or kwargs.get("max_completion_tokens")
+            raise MaxTokensExceededError(
+                f"Streaming response truncated (finish_reason='length'). "
+                f"Increase max_completion_tokens (current: {max_tokens}).",
+                max_tokens=max_tokens,
+                attempts=1,
+            )
 
     async def batch(self, requests: list[ChatRequest]) -> list[ChatCompletion | BaseException]:
         """Run many chat completions concurrently, preserving input order.
