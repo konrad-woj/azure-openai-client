@@ -28,15 +28,21 @@ Usage (context manager — recommended for services):
         result = await client.chat(deployment="gpt-4.1", messages=[...])
 
 Configuration (environment variables):
-    AZURE_OPENAI_ENDPOINT      — Azure OpenAI endpoint URL (required)
-    AZURE_OPENAI_API_KEY      — Azure OpenAI API key (required)
-    AZURE_OPENAI_API_VERSION  — API version, e.g. "2025-01-01-preview" (required)
+    AZURE_OPENAI_ENDPOINT      — Azure OpenAI or Foundry Serverless endpoint URL (required)
+    AZURE_OPENAI_API_KEY      — API key / inference key (required, unless using AAD)
+    AZURE_OPENAI_API_VERSION  — API version, e.g. "2025-01-01-preview" (Azure OpenAI only)
     DOMAIN_SYSTEM_PROMPT      — System prompt prepended to every request (optional)
+    AZURE_USE_AAD             — Set to "true" to use Entra ID token auth (Azure OpenAI only, optional)
 
     Deprecated fallbacks (used when the AZURE_OPENAI_* variables above are unset):
     AZURE_ENDPOINT         — legacy alias for AZURE_OPENAI_ENDPOINT
     OPENAI_API_KEY         — legacy alias for AZURE_OPENAI_API_KEY
     OPENAI_API_VERSION     — legacy alias for AZURE_OPENAI_API_VERSION
+
+Foundry Serverless auto-detection:
+    When the endpoint contains ".models.ai.azure.com" or ".inference.ai.azure.com"
+    the client automatically switches to AsyncOpenAI with Bearer auth and no api_version.
+    parse() is not supported on Foundry Serverless endpoints.
 """
 
 from __future__ import annotations
@@ -53,6 +59,7 @@ from openai import (
     APIStatusError,
     APITimeoutError,
     AsyncAzureOpenAI,
+    AsyncOpenAI,
     AuthenticationError,
     BadRequestError,
     RateLimitError,
@@ -134,13 +141,53 @@ class AsyncAzureOpenAIClient:
         self._domain_system_prompt: str = (
             domain_system_prompt if domain_system_prompt is not None else os.environ.get("DOMAIN_SYSTEM_PROMPT", "")
         )
-        self._client = AsyncAzureOpenAI(
-            # TODO: remove the legacy fallbacks once all dependents are migrated.
-            azure_endpoint=os.environ.get("AZURE_OPENAI_ENDPOINT") or os.environ.get("AZURE_ENDPOINT", ""),
-            api_key=os.environ.get("AZURE_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY", ""),
-            api_version=os.environ.get("AZURE_OPENAI_API_VERSION") or os.environ.get("OPENAI_API_VERSION", ""),
-            max_retries=0,  # Retries are handled manually
-            timeout=timeout,
+        self._client, self._is_foundry = self._build_client(timeout)
+
+    @staticmethod
+    def _build_client(timeout: float) -> tuple[AsyncAzureOpenAI | AsyncOpenAI, bool]:
+        """Construct the underlying OpenAI HTTP client based on the configured endpoint.
+
+        Returns a (client, is_foundry) tuple where is_foundry is True when the endpoint
+        is a Foundry Serverless URL and AsyncOpenAI is used instead of AsyncAzureOpenAI.
+        """
+        # TODO: remove the legacy fallbacks once all dependents are migrated.
+        endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT") or os.environ.get("AZURE_ENDPOINT", "")
+        api_key = os.environ.get("AZURE_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+        api_version = os.environ.get("AZURE_OPENAI_API_VERSION") or os.environ.get("OPENAI_API_VERSION", "")
+
+        if ".models.ai.azure.com" in endpoint or ".inference.ai.azure.com" in endpoint:
+            base_url = endpoint.rstrip("/") + "/v1"
+            return AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=timeout), True
+
+        if os.environ.get("AZURE_USE_AAD", "").lower() == "true":
+            from azure.identity.aio import (  # type: ignore[import-untyped]
+                DefaultAzureCredential,
+                get_bearer_token_provider,
+            )
+
+            token_provider = get_bearer_token_provider(
+                DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default"
+            )
+            return (
+                AsyncAzureOpenAI(
+                    azure_endpoint=endpoint,
+                    azure_ad_token_provider=token_provider,
+                    api_version=api_version,
+                    max_retries=0,
+                    timeout=timeout,
+                ),
+                False,
+            )
+
+        return (
+            AsyncAzureOpenAI(
+                azure_endpoint=endpoint,
+                api_key=api_key,
+                api_version=api_version,
+                max_retries=0,
+                timeout=timeout,
+            ),
+            False,
         )
 
     def _prepend_domain_system_prompt(
@@ -268,12 +315,18 @@ class AsyncAzureOpenAIClient:
             when ``include_usage`` is True.
 
         Raises:
+            NotImplementedError: Called against a Foundry Serverless endpoint (use chat() instead).
             MalformedResponseError: Azure returned a non-JSON response (e.g. HTML error page).
             ContentFilterError: Azure content filter blocked the response.
             MaxTokensExceededError: Output was truncated (finish_reason='length').
             ModelRefusalError: Model refused to produce a structured response.
             ValueError: Unexpected finish_reason returned by the API.
         """
+        if self._is_foundry:
+            raise NotImplementedError(
+                "parse() is not supported on Foundry Serverless endpoints. "
+                "Use chat() with response_format={'type': 'json_object'} and parse the content manually."
+            )
         messages = self._prepend_domain_system_prompt(messages)
         current_temperature: float | None = kwargs.get("temperature")
 
@@ -365,6 +418,24 @@ class AsyncAzureOpenAIClient:
                 model=deployment,
             )
         return response.data[0].embedding
+
+    async def batch_embed(self, texts: list[str], deployment: str) -> list[list[float]]:
+        """Return embedding vectors for a list of texts in a single API call.
+
+        Args:
+            texts: Input texts to embed.
+            deployment: Azure OpenAI / Foundry embedding deployment name.
+
+        Returns:
+            List of embedding vectors, one per input text, in input order.
+        """
+        async with self._semaphore:
+            response = await self._with_retry(
+                self._client.embeddings.create,
+                input=texts,
+                model=deployment,
+            )
+        return [item.embedding for item in sorted(response.data, key=lambda x: x.index)]
 
     async def close(self) -> None:
         await self._client.close()

@@ -24,7 +24,8 @@
 - **Structured output** — parse responses directly into Pydantic models
 - **Max tokens recovery** — retries with temperature increment when responses are truncated
 - **Batch execution** — concurrent requests with per-item exception capture
-- **Embeddings** — generate embedding vectors
+- **Embeddings** — generate embedding vectors (single and batch)
+- **Foundry Serverless** — auto-detects open model endpoints (Llama, Mistral, Phi, Cohere, etc.)
 - **LangGraph integration** — drop-in `AzureChatOpenAI` replacement that preserves all retry and error-handling behaviour
 
 ## Installation
@@ -39,20 +40,27 @@ For LangGraph / LangChain support:
 uv add "azure-openai-client[langgraph]"
 ```
 
+For Entra ID (AAD) authentication:
+
+```bash
+uv add "azure-openai-client[foundry]"
+```
+
 Requires Python >=3.13.
 
 ## Configuration
 
 Set the following environment variables before using the client:
 
-| Variable                    | Description                              | Required |
-|-----------------------------|-------------------------------------------|----------|
-| `AZURE_OPENAI_ENDPOINT`     | Azure OpenAI endpoint URL                | Yes      |
-| `AZURE_OPENAI_API_KEY`      | Azure OpenAI API key                     | Yes      |
-| `AZURE_OPENAI_API_VERSION`  | API version (e.g. `2025-01-01-preview`)  | Yes      |
-| `DOMAIN_SYSTEM_PROMPT`      | System prompt prepended to every request | No       |
+| Variable                    | Description                                                    | Required                  |
+|-----------------------------|------------------------------------------------------------------|---------------------------|
+| `AZURE_OPENAI_ENDPOINT`     | Azure OpenAI or Foundry Serverless endpoint URL                 | Yes                       |
+| `AZURE_OPENAI_API_KEY`      | API key / inference key                                         | Yes (unless using AAD)    |
+| `AZURE_OPENAI_API_VERSION`  | API version (e.g. `2025-01-01-preview`)                         | Azure OpenAI only         |
+| `DOMAIN_SYSTEM_PROMPT`      | System prompt prepended to every request                        | No                        |
+| `AZURE_USE_AAD`             | Set to `true` to use Entra ID token auth instead of an API key  | No (Azure OpenAI only)    |
 
-Deprecated fallbacks (used when the variables above are unset): `AZURE_ENDPOINT`, `OPENAI_API_KEY`, `OPENAI_API_VERSION`.
+Deprecated fallbacks (used when the `AZURE_OPENAI_*` variables above are unset): `AZURE_ENDPOINT`, `OPENAI_API_KEY`, `OPENAI_API_VERSION`.
 
 ## Usage
 
@@ -77,9 +85,11 @@ print(result.choices[0].message.content)
 from pydantic import BaseModel
 from azure_openai_client import AsyncAzureOpenAIClient
 
+
 class Summary(BaseModel):
     title: str
     bullets: list[str]
+
 
 client = AsyncAzureOpenAIClient()
 result = await client.parse(
@@ -106,8 +116,7 @@ from azure_openai_client import AsyncAzureOpenAIClient
 
 client = AsyncAzureOpenAIClient()
 requests = [
-    {"deployment": "gpt-4o-mini", "messages": [{"role": "user", "content": f"Question {i}"}]}
-    for i in range(10)
+    {"deployment": "gpt-4o-mini", "messages": [{"role": "user", "content": f"Question {i}"}]} for i in range(10)
 ]
 
 results = await client.batch(requests)
@@ -125,9 +134,11 @@ for r in results:
 from pydantic import BaseModel
 from azure_openai_client import AsyncAzureOpenAIClient
 
+
 class Summary(BaseModel):
     title: str
     bullets: list[str]
+
 
 client = AsyncAzureOpenAIClient()
 results = await client.batch_parse(
@@ -143,7 +154,15 @@ results = await client.batch_parse(
 from azure_openai_client import AsyncAzureOpenAIClient
 
 client = AsyncAzureOpenAIClient()
+
+# Single text
 vector = await client.embed(text="some text", deployment="text-embedding-3-large")
+
+# Batch (efficient — one API call, order preserved)
+vectors = await client.batch_embed(
+    texts=["first document", "second document", "third document"],
+    deployment="text-embedding-3-large",
+)
 ```
 
 #### Context manager (recommended for services)
@@ -163,15 +182,15 @@ async with AsyncAzureOpenAIClient() as client:
 from azure_openai_client import AsyncAzureOpenAIClient
 
 client = AsyncAzureOpenAIClient(
-    max_concurrency=50,        # max concurrent requests (default: 50)
-    timeout=300.0,             # request timeout in seconds (default: 300)
-    max_retries=6,             # max retry attempts (default: 6)
-    retry_base_delay=1.0,      # base delay for exponential backoff (default: 1.0)
-    retry_jitter=0.1,          # random jitter added to delay (default: 0.1)
-    max_tokens_retries=2,      # retries when response is truncated (default: 2)
-    temperature_increment=0.1, # temperature bump per truncation retry (default: 0.1)
-    max_temperature=1.2,       # temperature ceiling (default: 1.2)
-    domain_system_prompt=None, # override DOMAIN_SYSTEM_PROMPT env var (default: None)
+    max_concurrency=50,  # max concurrent requests (default: 50)
+    timeout=300.0,  # request timeout in seconds (default: 300)
+    max_retries=6,  # max retry attempts (default: 6)
+    retry_base_delay=1.0,  # base delay for exponential backoff (default: 1.0)
+    retry_jitter=0.1,  # random jitter added to delay (default: 0.1)
+    max_tokens_retries=2,  # retries when response is truncated (default: 2)
+    temperature_increment=0.1,  # temperature bump per truncation retry (default: 0.1)
+    max_temperature=1.2,  # temperature ceiling (default: 1.2)
+    domain_system_prompt=None,  # override DOMAIN_SYSTEM_PROMPT env var (default: None)
 )
 ```
 
@@ -212,6 +231,56 @@ except MalformedResponseError as e:
 
 > **Note:** Some newer models (e.g. GPT-5-mini) reject `max_tokens` or explicit `temperature` values. The client detects these errors and automatically retries with the corrected parameters without consuming a retry slot.
 
+## Foundry Serverless (open models)
+
+When `AZURE_OPENAI_ENDPOINT` contains `.models.ai.azure.com` or `.inference.ai.azure.com` the client automatically switches to the correct HTTP client (no `api_version`, Bearer auth). No code changes required.
+
+### Chat with an open model (Llama 3.3)
+
+```python
+import os
+
+os.environ["AZURE_OPENAI_ENDPOINT"] = "https://my-llama-deployment.eastus.models.ai.azure.com"
+os.environ["AZURE_OPENAI_API_KEY"] = "<inference key>"
+# AZURE_OPENAI_API_VERSION is not used for Foundry Serverless
+
+from azure_openai_client import AsyncAzureOpenAIClient
+
+client = AsyncAzureOpenAIClient()
+result = await client.chat(
+    deployment="azureml-meta-llama-3-3-70b-instruct",
+    messages=[{"role": "user", "content": "Explain quantum entanglement simply."}],
+)
+print(result.choices[0].message.content)
+```
+
+### Embeddings with an open model (Cohere Embed v3)
+
+```python
+import os
+
+os.environ["AZURE_OPENAI_ENDPOINT"] = "https://my-cohere-deployment.eastus.models.ai.azure.com"
+os.environ["AZURE_OPENAI_API_KEY"] = "<inference key>"
+
+from azure_openai_client import AsyncAzureOpenAIClient
+
+client = AsyncAzureOpenAIClient()
+
+# Single text
+vector = await client.embed(
+    text="Azure AI Foundry makes open models easy.",
+    deployment="cohere-embed-v3-english",
+)
+
+# Batch (one API call, order preserved)
+vectors = await client.batch_embed(
+    texts=["first document", "second document", "third document"],
+    deployment="cohere-embed-v3-english",
+)
+```
+
+> **Note:** `parse()` and `with_structured_output(PydanticModel)` are **not supported** on Foundry Serverless endpoints — most open models do not implement the structured output extension. Use `chat()` with `response_format={"type": "json_object"}` and parse the content manually.
+
 ## LangGraph adapter
 
 `AzureOpenAILangChainAdapter` wraps the client as a LangChain `BaseChatModel`, making it a drop-in replacement for `AzureChatOpenAI` in any LangGraph agent. All custom behaviour — retries, semaphore, content-filter extraction, max-tokens recovery — runs transparently inside the adapter.
@@ -236,10 +305,12 @@ print(response.content)
 ```python
 from langchain_core.tools import tool
 
+
 @tool
 def get_weather(city: str) -> str:
     """Return the current weather for a city."""
     return f"Sunny in {city}"
+
 
 llm_with_tools = llm.bind_tools([get_weather])
 ```
@@ -249,13 +320,13 @@ llm_with_tools = llm.bind_tools([get_weather])
 ```python
 from pydantic import BaseModel
 
+
 class Sentiment(BaseModel):
     label: str
     score: float
 
-result = await llm.with_structured_output(Sentiment).ainvoke([
-    {"role": "user", "content": "The product is great!"}
-])
+
+result = await llm.with_structured_output(Sentiment).ainvoke([{"role": "user", "content": "The product is great!"}])
 # result is a validated Sentiment instance
 print(result.label, result.score)
 ```
@@ -269,18 +340,23 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 
+
 class State(TypedDict):
     messages: Annotated[list, add_messages]
+
 
 llm = AzureOpenAILangChainAdapter(client=AsyncAzureOpenAIClient(), deployment="gpt-4.1")
 llm_with_tools = llm.bind_tools([get_weather])
 
+
 async def llm_node(state: State):
     return {"messages": [await llm_with_tools.ainvoke(state["messages"])]}
+
 
 def route(state: State):
     last = state["messages"][-1]
     return "tools" if getattr(last, "tool_calls", None) else END
+
 
 graph = StateGraph(State)
 graph.add_node("llm", llm_node)
