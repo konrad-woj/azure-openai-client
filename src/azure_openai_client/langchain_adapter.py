@@ -26,13 +26,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, cast
 
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
+    AIMessageChunk,
     BaseMessage,
     ChatMessage,
     HumanMessage,
@@ -40,7 +41,8 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.messages.ai import InputTokenDetails, OutputTokenDetails, UsageMetadata
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages.tool import ToolCallChunk
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from openai.types.chat import ChatCompletion
 from openai.types.completion_usage import CompletionUsage
 from pydantic import BaseModel as PydanticBaseModel
@@ -265,6 +267,78 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
 
         response = await self.client.chat(self.deployment, openai_messages, **kwargs)
         return _openai_response_to_chat_result(response)
+
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        """Stream tokens from the model, one chunk at a time.
+
+        Structured output (Pydantic ``response_format``) does not support
+        streaming; that path falls back to a single non-streaming call and
+        yields one chunk containing the full content.
+
+        Tool call deltas are forwarded as ``tool_call_chunks`` so LangGraph's
+        ``ToolNode`` can assemble them into ``AIMessage.tool_calls``.
+        """
+        openai_messages = _lc_messages_to_openai(messages)
+        if stop:
+            kwargs["stop"] = stop
+
+        response_format = kwargs.pop("response_format", None)
+
+        if isinstance(response_format, type) and issubclass(response_format, PydanticBaseModel):
+            # parse() does not support streaming; emit the full response as one chunk.
+            result = await self._agenerate(
+                messages, stop=stop, run_manager=run_manager, response_format=response_format, **kwargs
+            )
+            msg = cast(AIMessage, result.generations[0].message)
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content=msg.content or "",
+                    additional_kwargs=msg.additional_kwargs,
+                    usage_metadata=msg.usage_metadata,
+                )
+            )
+            return
+
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+
+        async for chunk in self.client.stream_chat(self.deployment, openai_messages, **kwargs):
+            # The final chunk of a stream_options={"include_usage": True} stream carries usage
+            # with an empty choices list — surface it instead of dropping it on the floor.
+            usage_metadata = _usage_to_metadata(chunk.usage) if chunk.usage else None
+            if not chunk.choices and usage_metadata is None:
+                continue
+
+            delta = chunk.choices[0].delta if chunk.choices else None
+            content = (delta.content or "") if delta else ""
+
+            tool_call_chunks: list[ToolCallChunk] = []
+            if delta and delta.tool_calls:
+                for tc in delta.tool_calls:
+                    tool_call_chunks.append(
+                        {
+                            "index": tc.index,
+                            "id": getattr(tc, "id", None),
+                            "name": getattr(tc.function, "name", None) if tc.function else None,
+                            "args": (getattr(tc.function, "arguments", "") or "") if tc.function else "",
+                            "type": "tool_call_chunk",
+                        }
+                    )
+
+            gen_chunk = ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content=content, tool_call_chunks=tool_call_chunks, usage_metadata=usage_metadata
+                )
+            )
+            if run_manager:
+                await run_manager.on_llm_new_token(content, chunk=gen_chunk)
+            yield gen_chunk
 
     # ------------------------------------------------------------------
     # Tool calling

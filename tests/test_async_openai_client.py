@@ -130,6 +130,23 @@ class TestEnvVarConfiguration:
         assert client._is_foundry is False
         assert client._credential is mock_credential.return_value
 
+    def test_foundry_endpoint_takes_precedence_over_aad(self, monkeypatch):
+        """A Foundry Serverless endpoint must win even if AZURE_USE_AAD=true is also set —
+        AAD/DefaultAzureCredential should never be constructed in that case."""
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-llama.eastus.models.ai.azure.com")
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "inference-key")
+        monkeypatch.setenv("AZURE_USE_AAD", "true")
+
+        with (
+            patch("azure.identity.aio.DefaultAzureCredential") as mock_credential,
+            patch("azure_openai_client.async_openai_client.AsyncOpenAI"),
+        ):
+            client = AsyncAzureOpenAIClient()
+
+        assert client._is_foundry is True
+        assert client._credential is None
+        mock_credential.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_close_also_closes_aad_credential(self, monkeypatch):
         """The AAD credential's async session must be released alongside the HTTP client, or it leaks."""
@@ -273,9 +290,14 @@ class TestBackoffDelay:
         jitter = client._retry_jitter
         assert base * (1 - jitter) <= delay <= base * (1 + jitter)
 
-    def test_never_negative(self, client):
-        for attempt in range(client._max_retries):
-            assert client._backoff_delay(attempt) >= 0.0
+    def test_never_negative(self):
+        """With jitter magnitude exceeding the base delay, the raw base+jitter sum goes negative
+        and must be clamped — a jitter <= 1.0 config can never actually exercise that clamp."""
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI"):
+            client = AsyncAzureOpenAIClient(retry_jitter=2.0)
+
+        with patch("azure_openai_client.async_openai_client.random.random", return_value=0.0):
+            assert client._backoff_delay(0) == 0.0
 
 
 class TestRateLimitDelay:
@@ -312,6 +334,16 @@ class TestRateLimitDelay:
             expected = client._backoff_delay(0)
             delay = client._rate_limit_delay(exc, attempt=0)
         assert delay == expected
+
+    def test_backoff_wins_when_retry_after_header_is_smaller(self, client):
+        """max(backoff, retry_after) must not collapse to just 'return retry_after' — at a high
+        attempt count the exponential backoff can exceed a small server-supplied header value."""
+        exc = self._make_exc(retry_after="1")
+        with patch("azure_openai_client.async_openai_client.random.random", return_value=0.5):
+            expected_backoff = client._backoff_delay(attempt=10)
+            delay = client._rate_limit_delay(exc, attempt=10)
+        assert expected_backoff > 1.0
+        assert delay == expected_backoff
 
 
 # ---------------------------------------------------------------------------
@@ -734,6 +766,24 @@ class TestParseFoundryGuard:
 
         with pytest.raises(NotImplementedError):
             await client.parse("some-deployment", [], _Schema)
+
+    @pytest.mark.asyncio
+    async def test_batch_parse_captures_not_implemented_in_place_on_foundry_serverless(self, monkeypatch):
+        """batch_parse() wraps every parse() call in gather(return_exceptions=True) — the Foundry
+        guard's NotImplementedError must show up captured in the results list like any other
+        exception, not escape and abort the whole batch."""
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-llama.eastus.models.ai.azure.com")
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "inference-key")
+
+        with patch("azure_openai_client.async_openai_client.AsyncOpenAI"):
+            client = AsyncAzureOpenAIClient()
+
+        results = await client.batch_parse(
+            [{"deployment": "some-deployment", "messages": []}],
+            response_format=_Schema,
+        )
+
+        assert isinstance(results[0], NotImplementedError)
 
 
 # ---------------------------------------------------------------------------
