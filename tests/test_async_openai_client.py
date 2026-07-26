@@ -1014,3 +1014,16 @@ class TestBatchParse:
         )
 
         assert results == [(item, usage)]
+
+    @pytest.mark.asyncio
+    async def test_per_request_include_usage_key_does_not_collide_with_batch_flag(self, client_and_mock):
+        """A stray 'include_usage' key inside a request dict must not raise a duplicate-kwarg TypeError."""
+        client, mock_inner = client_and_mock
+        mock_inner.beta.chat.completions.parse.return_value = _parse_response(_parse_choice())
+
+        results = await client.batch_parse(
+            [{"deployment": "gpt-4o", "messages": [], "include_usage": True}],
+            response_format=_Schema,
+        )
+
+        assert results[0] == _Schema(value="ok")

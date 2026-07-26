@@ -39,7 +39,7 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from langchain_core.messages.ai import InputTokenDetails, UsageMetadata
+from langchain_core.messages.ai import InputTokenDetails, OutputTokenDetails, UsageMetadata
 from langchain_core.outputs import ChatGeneration, ChatResult
 from openai.types.chat import ChatCompletion
 from openai.types.completion_usage import CompletionUsage
@@ -98,20 +98,27 @@ def _lc_messages_to_openai(messages: list[BaseMessage]) -> list[dict[str, Any]]:
 
 
 def _usage_to_metadata(usage: CompletionUsage | None) -> UsageMetadata | None:
-    """Convert an OpenAI CompletionUsage into LangChain's UsageMetadata.
-
-    Includes the cached-token breakdown (Azure OpenAI prompt caching) so cost
-    tracking can distinguish cache-read tokens from fresh input tokens.
-    """
+    """Convert an OpenAI CompletionUsage into LangChain's UsageMetadata, including cache and reasoning breakdown."""
     if usage is None:
         return None
-    cached_tokens = getattr(usage.prompt_tokens_details, "cached_tokens", None)
-    return UsageMetadata(
+
+    metadata = UsageMetadata(
         input_tokens=usage.prompt_tokens,
         output_tokens=usage.completion_tokens,
         total_tokens=usage.total_tokens,
-        input_token_details=InputTokenDetails(cache_read=cached_tokens or 0),
     )
+
+    prompt_details = usage.prompt_tokens_details
+    cached_tokens = prompt_details.cached_tokens if prompt_details else None
+    if cached_tokens is not None:
+        metadata["input_token_details"] = InputTokenDetails(cache_read=cached_tokens)
+
+    completion_details = usage.completion_tokens_details
+    reasoning_tokens = completion_details.reasoning_tokens if completion_details else None
+    if reasoning_tokens is not None:
+        metadata["output_token_details"] = OutputTokenDetails(reasoning=reasoning_tokens)
+
+    return metadata
 
 
 def _openai_response_to_chat_result(response: ChatCompletion) -> ChatResult:
@@ -228,11 +235,13 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
         # Pop response_format before inspecting so it is never forwarded
         # accidentally if we decide to route to parse().
         response_format = kwargs.pop("response_format", None)
+        # include_usage is always True for this internal call — drop any caller-bound value
+        # (e.g. via .bind(include_usage=...)) so it can't collide with the explicit kwarg below.
+        kwargs.pop("include_usage", None)
 
         if isinstance(response_format, type) and issubclass(response_format, PydanticBaseModel):
             # Delegate to parse() which adds structured-output-specific error
             # handling (MaxTokensExceededError, ModelRefusalError, etc.).
-            kwargs.pop("include_usage", None)
             parsed, usage = await self.client.parse(
                 self.deployment, openai_messages, response_format, include_usage=True, **kwargs
             )

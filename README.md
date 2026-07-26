@@ -1,6 +1,21 @@
 # Async AzureOpenAI wrapper with extensive error handling for production use
 
-A production-grade async client for Azure OpenAI with automatic retries, concurrency control, and structured output support.
+> TL;DR: A production-grade async client for Azure OpenAI with automatic retries, concurrency control, structured output support, and a drop-in LangGraph/LangChain adapter.
+
+## TOC
+
+- [Features](#features)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Usage](#usage)
+  - [Getting Started](#getting-started)
+  - [Examples](#examples)
+  - [API Reference](#api-reference)
+  - [Guardrails](#guardrails)
+- [LangGraph adapter](#langgraph-adapter)
+- [Development](#development)
+- [License](#license)
+- [Contributing](#contributing)
 
 ## Features
 
@@ -10,17 +25,18 @@ A production-grade async client for Azure OpenAI with automatic retries, concurr
 - **Max tokens recovery** — retries with temperature increment when responses are truncated
 - **Batch execution** — concurrent requests with per-item exception capture
 - **Embeddings** — generate embedding vectors
+- **LangGraph integration** — drop-in `AzureChatOpenAI` replacement that preserves all retry and error-handling behaviour
 
 ## Installation
 
 ```bash
-pip install azure-openai-client
+uv add azure-openai-client
 ```
 
 For LangGraph / LangChain support:
 
 ```bash
-pip install "azure-openai-client[langgraph]"
+uv add "azure-openai-client[langgraph]"
 ```
 
 Requires Python >=3.13.
@@ -29,18 +45,18 @@ Requires Python >=3.13.
 
 Set the following environment variables before using the client:
 
-| Variable                     | Description                              | Required |
-|-------------------------------|------------------------------------------|----------|
-| `AZURE_OPENAI_ENDPOINT`      | Azure OpenAI endpoint URL                | Yes      |
+| Variable                    | Description                              | Required |
+|-----------------------------|-------------------------------------------|----------|
+| `AZURE_OPENAI_ENDPOINT`     | Azure OpenAI endpoint URL                | Yes      |
 | `AZURE_OPENAI_API_KEY`      | Azure OpenAI API key                     | Yes      |
 | `AZURE_OPENAI_API_VERSION`  | API version (e.g. `2025-01-01-preview`)  | Yes      |
-| `DOMAIN_SYSTEM_PROMPT`       | System prompt prepended to every request | No       |
+| `DOMAIN_SYSTEM_PROMPT`      | System prompt prepended to every request | No       |
 
 Deprecated fallbacks (used when the variables above are unset): `AZURE_ENDPOINT`, `OPENAI_API_KEY`, `OPENAI_API_VERSION`.
 
 ## Usage
 
-### Single chat completion
+### Getting Started
 
 ```python
 from azure_openai_client import AsyncAzureOpenAIClient
@@ -53,7 +69,9 @@ result = await client.chat(
 print(result.choices[0].message.content)
 ```
 
-### Structured output (Pydantic model)
+### Examples
+
+#### Structured output (Pydantic model)
 
 ```python
 from pydantic import BaseModel
@@ -71,9 +89,17 @@ result = await client.parse(
 )
 # result is a validated Summary instance
 print(result.title)
+
+# Pass include_usage=True to also get the CompletionUsage (token counts, cache breakdown):
+result, usage = await client.parse(
+    deployment="gpt-4o",
+    messages=[{"role": "user", "content": "Summarize the French Revolution."}],
+    response_format=Summary,
+    include_usage=True,
+)
 ```
 
-### Batch chat completions
+#### Batch chat completions
 
 ```python
 from azure_openai_client import AsyncAzureOpenAIClient
@@ -93,7 +119,7 @@ for r in results:
         print(r.choices[0].message.content)
 ```
 
-### Batch structured output
+#### Batch structured output
 
 ```python
 from pydantic import BaseModel
@@ -108,9 +134,10 @@ results = await client.batch_parse(
     [{"deployment": "gpt-4.1", "messages": [...]} for _ in range(5)],
     response_format=Summary,
 )
+# Pass include_usage=True for a list of (Summary, CompletionUsage | None) tuples instead.
 ```
 
-### Embeddings
+#### Embeddings
 
 ```python
 from azure_openai_client import AsyncAzureOpenAIClient
@@ -119,7 +146,7 @@ client = AsyncAzureOpenAIClient()
 vector = await client.embed(text="some text", deployment="text-embedding-3-large")
 ```
 
-### Context manager (recommended for services)
+#### Context manager (recommended for services)
 
 ```python
 from azure_openai_client import AsyncAzureOpenAIClient
@@ -128,7 +155,9 @@ async with AsyncAzureOpenAIClient() as client:
     result = await client.chat(deployment="gpt-4o", messages=[...])
 ```
 
-## Client configuration
+### API Reference
+
+#### Client configuration
 
 ```python
 from azure_openai_client import AsyncAzureOpenAIClient
@@ -146,7 +175,7 @@ client = AsyncAzureOpenAIClient(
 )
 ```
 
-## Error handling
+### Guardrails
 
 ```python
 from azure_openai_client.exceptions import (
@@ -168,18 +197,18 @@ except MalformedResponseError as e:
     print("Unexpected response format:", e.response)
 ```
 
-### Retry behaviour
+#### Retry behaviour
 
 | Error type              | Retried                             |
-|-------------------------|-------------------------------------|
-| `AuthenticationError`   | No                                  |
-| `BadRequestError` (4xx) | No (unless auto-fixable params)     |
-| `CancelledError`        | No                                  |
-| `APIConnectionError`    | Yes                                 |
-| `APITimeoutError`       | Yes                                 |
-| `RateLimitError`        | Yes (respects `Retry-After` header) |
-| `APIStatusError` 5xx    | Yes                                 |
-| Malformed HTML response | Yes                                 |
+|--------------------------|-------------------------------------|
+| `AuthenticationError`    | No                                  |
+| `BadRequestError` (4xx)  | No (unless auto-fixable params)     |
+| `CancelledError`         | No                                  |
+| `APIConnectionError`     | Yes                                 |
+| `APITimeoutError`        | Yes                                 |
+| `RateLimitError`         | Yes (respects `Retry-After` header) |
+| `APIStatusError` 5xx     | Yes                                 |
+| Malformed HTML response  | Yes                                 |
 
 > **Note:** Some newer models (e.g. GPT-5-mini) reject `max_tokens` or explicit `temperature` values. The client detects these errors and automatically retries with the corrected parameters without consuming a retry slot.
 
@@ -193,7 +222,7 @@ except MalformedResponseError as e:
 from azure_openai_client import AsyncAzureOpenAIClient, AzureOpenAILangChainAdapter
 
 llm = AzureOpenAILangChainAdapter(
-    client=AsyncAzureOpenAIClient.get_instance(),
+    client=AsyncAzureOpenAIClient(),
     deployment="gpt-4.1",
     model_name="gpt-4.1",
 )
@@ -243,7 +272,7 @@ from langgraph.prebuilt import ToolNode
 class State(TypedDict):
     messages: Annotated[list, add_messages]
 
-llm = AzureOpenAILangChainAdapter(client=AsyncAzureOpenAIClient.get_instance(), deployment="gpt-4.1")
+llm = AzureOpenAILangChainAdapter(client=AsyncAzureOpenAIClient(), deployment="gpt-4.1")
 llm_with_tools = llm.bind_tools([get_weather])
 
 async def llm_node(state: State):
@@ -271,7 +300,7 @@ print(result["messages"][-1].content)
 uv sync
 
 # Run tests
-pytest
+uv run pytest
 
 # Lint and format
 uv run task precommits
@@ -280,3 +309,7 @@ uv run task precommits
 ## License
 
 MIT
+
+## Contributing
+
+Issues and pull requests are welcome.

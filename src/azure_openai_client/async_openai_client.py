@@ -342,7 +342,7 @@ class AsyncAzureOpenAIClient:
                 messages=r["messages"],
                 response_format=response_format,
                 include_usage=include_usage,
-                **{k: v for k, v in r.items() if k not in ("deployment", "messages")},
+                **{k: v for k, v in r.items() if k not in ("deployment", "messages", "include_usage")},
             )
             for r in requests
         ]
