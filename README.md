@@ -7,11 +7,13 @@
 - [Features](#features)
 - [Installation](#installation)
 - [Configuration](#configuration)
+  - [Endpoint kinds](#endpoint-kinds)
 - [Usage](#usage)
   - [Getting Started](#getting-started)
   - [Examples](#examples)
   - [API Reference](#api-reference)
   - [Guardrails](#guardrails)
+- [Microsoft Foundry](#microsoft-foundry)
 - [LangGraph adapter](#langgraph-adapter)
 - [Development](#development)
 - [License](#license)
@@ -24,8 +26,10 @@
 - **Structured output** — parse responses directly into Pydantic models
 - **Max tokens recovery** — retries with temperature increment when responses are truncated
 - **Batch execution** — concurrent requests with per-item exception capture
+- **Streaming** — token streaming with the same retry policy on connect
 - **Embeddings** — generate embedding vectors (single and batch)
-- **Foundry Serverless** — auto-detects open model endpoints (Llama, Mistral, Phi, Cohere, etc.)
+- **Microsoft Foundry** — works with classic Azure OpenAI, the v1 API (`/openai/v1/`, incl. Foundry models such as DeepSeek or Grok), and legacy Foundry Serverless endpoints, detected from the endpoint URL
+- **Entra ID (AAD) auth** — keyless auth with automatic token refresh
 - **LangGraph integration** — drop-in `AzureChatOpenAI` replacement that preserves all retry and error-handling behaviour
 
 ## Installation
@@ -52,15 +56,33 @@ Requires Python >=3.13.
 
 Set the following environment variables before using the client:
 
-| Variable                    | Description                                                    | Required                  |
-|-----------------------------|------------------------------------------------------------------|---------------------------|
-| `AZURE_OPENAI_ENDPOINT`     | Azure OpenAI or Foundry Serverless endpoint URL                 | Yes                       |
-| `AZURE_OPENAI_API_KEY`      | API key / inference key                                         | Yes (unless using AAD)    |
-| `AZURE_OPENAI_API_VERSION`  | API version (e.g. `2025-01-01-preview`)                         | Azure OpenAI only         |
-| `DOMAIN_SYSTEM_PROMPT`      | System prompt prepended to every request                        | No                        |
-| `AZURE_USE_AAD`             | Set to `true` to use Entra ID token auth instead of an API key  | No (Azure OpenAI only)    |
+| Variable                    | Description                                                    | Required                      |
+|-----------------------------|----------------------------------------------------------------|-------------------------------|
+| `AZURE_OPENAI_ENDPOINT`     | Endpoint URL — see [Endpoint kinds](#endpoint-kinds)           | Yes                           |
+| `AZURE_OPENAI_API_KEY`      | API key / inference key                                        | Yes (unless using AAD)        |
+| `AZURE_OPENAI_API_VERSION`  | API version (e.g. `2025-01-01-preview`)                        | Classic endpoints only        |
+| `DOMAIN_SYSTEM_PROMPT`      | System prompt prepended to every request                       | No                            |
+| `AZURE_USE_AAD`             | Set to `true` to use Entra ID token auth instead of an API key | No (not on legacy serverless) |
 
 Deprecated fallbacks (used when the `AZURE_OPENAI_*` variables above are unset): `AZURE_ENDPOINT`, `OPENAI_API_KEY`, `OPENAI_API_VERSION`.
+
+To target a different resource per client, pass `azure_endpoint`, `api_key` and `api_version` to the constructor; they take precedence over the environment variables and go through the same endpoint detection:
+
+```python
+other_client = AsyncAzureOpenAIClient(azure_endpoint="https://other-resource.openai.azure.com/", api_key="...")
+```
+
+The constructor raises `ValueError` when no endpoint is configured, or when a classic endpoint has no `api_version`.
+
+### Endpoint kinds
+
+| Endpoint                   | Example                                                                                       | `api_version` | AAD scope                                      | `parse()` |
+|----------------------------|-----------------------------------------------------------------------------------------------|---------------|------------------------------------------------|-----------|
+| Classic Azure OpenAI       | `https://<res>.openai.azure.com/`                                                             | Required      | `https://cognitiveservices.azure.com/.default` | Yes       |
+| v1 API / Microsoft Foundry | `https://<res>.openai.azure.com/openai/v1/`, `https://<res>.services.ai.azure.com/openai/v1/` | Not used      | `https://ai.azure.com/.default`                | Yes       |
+| Legacy Foundry Serverless  | `https://<x>.<region>.models.ai.azure.com`, `https://<x>.<region>.inference.ai.azure.com`     | Not used      | Not supported (key only)                       | No        |
+
+The v1 API is Microsoft's recommended path for new projects: no API version to track, and the same chat completions call also serves Foundry models from other providers (e.g. DeepSeek, Grok).
 
 ## Usage
 
@@ -174,6 +196,20 @@ async with AsyncAzureOpenAIClient() as client:
     result = await client.chat(deployment="gpt-4o", messages=[...])
 ```
 
+#### Streaming
+
+```python
+import contextlib
+
+# aclosing() releases the HTTP connection and concurrency slot immediately if you stop early.
+async with contextlib.aclosing(client.stream_chat(deployment="gpt-4o", messages=[...])) as chunks:
+    async for chunk in chunks:
+        if chunk.choices and chunk.choices[0].delta.content:
+            print(chunk.choices[0].delta.content, end="")
+```
+
+`ContentFilterError` and `MaxTokensExceededError` are raised after the last chunk; there is no max-tokens retry while streaming.
+
 ### API Reference
 
 #### Client configuration
@@ -191,6 +227,9 @@ client = AsyncAzureOpenAIClient(
     temperature_increment=0.1,  # temperature bump per truncation retry (default: 0.1)
     max_temperature=1.2,  # temperature ceiling (default: 1.2)
     domain_system_prompt=None,  # override DOMAIN_SYSTEM_PROMPT env var (default: None)
+    azure_endpoint=None,  # override AZURE_OPENAI_ENDPOINT (default: None)
+    api_key=None,  # override AZURE_OPENAI_API_KEY (default: None)
+    api_version=None,  # override AZURE_OPENAI_API_VERSION (default: None)
 )
 ```
 
@@ -231,11 +270,29 @@ except MalformedResponseError as e:
 
 > **Note:** Some newer models (e.g. GPT-5-mini) reject `max_tokens` or explicit `temperature` values. The client detects these errors and automatically retries with the corrected parameters without consuming a retry slot.
 
-## Foundry Serverless (open models)
+## Microsoft Foundry
 
-When `AZURE_OPENAI_ENDPOINT` contains `.models.ai.azure.com` or `.inference.ai.azure.com` the client automatically switches to the correct HTTP client (no `api_version`, Bearer auth). No code changes required.
+### v1 API (recommended)
 
-### Chat with an open model (Llama 3.3)
+End the endpoint with `/openai/v1/`; no `api_version` is needed and `parse()` works as usual. Use the resource endpoint (`https://<res>.services.ai.azure.com/openai/v1/`), not the Foundry *project* endpoint (`.../api/projects/<project>`):
+
+```python
+from azure_openai_client import AsyncAzureOpenAIClient
+
+client = AsyncAzureOpenAIClient(azure_endpoint="https://my-resource.services.ai.azure.com/openai/v1/", api_key="...")
+result = await client.chat(
+    deployment="DeepSeek-V3.1",  # any chat model deployed on the Foundry resource
+    messages=[{"role": "user", "content": "Explain quantum entanglement simply."}],
+)
+```
+
+For keyless auth, install the `foundry` extra, grant the identity the **Cognitive Services OpenAI User** role and set `AZURE_USE_AAD=true`; tokens are refreshed automatically.
+
+### Legacy Foundry Serverless (open models)
+
+When `AZURE_OPENAI_ENDPOINT` contains `.models.ai.azure.com` or `.inference.ai.azure.com` the client automatically switches to the correct HTTP client (no `api_version`, key auth). Microsoft is retiring these endpoints in favour of the v1 API above.
+
+#### Chat with an open model (Llama 3.3)
 
 ```python
 import os
@@ -254,7 +311,7 @@ result = await client.chat(
 print(result.choices[0].message.content)
 ```
 
-### Embeddings with an open model (Cohere Embed v3)
+#### Embeddings with an open model (Cohere Embed v3)
 
 ```python
 import os
@@ -279,7 +336,7 @@ vectors = await client.batch_embed(
 )
 ```
 
-> **Note:** `parse()` and `with_structured_output(PydanticModel)` are **not supported** on Foundry Serverless endpoints — most open models do not implement the structured output extension. Use `chat()` with `response_format={"type": "json_object"}` and parse the content manually.
+> **Note:** `parse()` and `with_structured_output(PydanticModel)` are **not supported** on legacy Foundry Serverless endpoints. Use a v1 endpoint, or `chat()` with `response_format={"type": "json_object"}` and parse the content manually.
 
 ## LangGraph adapter
 

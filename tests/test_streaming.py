@@ -12,8 +12,9 @@ Tests verify:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -76,10 +77,30 @@ def _usage_chunk(prompt_tokens: int, completion_tokens: int, total_tokens: int) 
     return c
 
 
-async def _fake_stream(chunks: list) -> AsyncGenerator[MagicMock]:
-    """Async generator that yields the given chunks."""
-    for ch in chunks:
-        yield ch
+class _FakeStream:
+    """Stand-in for openai.AsyncStream: async-iterable and an async context manager that records closing."""
+
+    def __init__(self, source: list | AsyncIterator[MagicMock]) -> None:
+        self._source = source
+        self.closed = False
+
+    async def __aenter__(self) -> _FakeStream:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        self.closed = True
+
+    async def __aiter__(self) -> AsyncGenerator[MagicMock]:
+        if isinstance(self._source, list):
+            for chunk in self._source:
+                yield chunk
+        else:
+            async for chunk in self._source:
+                yield chunk
+
+
+def _fake_stream(source: list | AsyncIterator[MagicMock]) -> _FakeStream:
+    return _FakeStream(source)
 
 
 def _mock_create_stream(inner_mock: MagicMock, chunks: list) -> None:
@@ -96,7 +117,7 @@ def _mock_create_stream(inner_mock: MagicMock, chunks: list) -> None:
 def inner_mock() -> MagicMock:
     m = MagicMock()
     m.chat.completions.create = AsyncMock()
-    m.beta.chat.completions.parse = AsyncMock()
+    m.chat.completions.parse = AsyncMock()
     return m
 
 
@@ -145,11 +166,11 @@ class TestStreamChat:
                 yield _chunk("ok", finish_reason="stop")
 
             concurrent -= 1
-            return _gen()
+            return _fake_stream(_gen())
 
         inner = MagicMock()
         inner.chat.completions.create = _tracked_create
-        inner.beta.chat.completions.parse = AsyncMock()
+        inner.chat.completions.parse = AsyncMock()
 
         with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI", return_value=inner):
             client = AsyncAzureOpenAIClient(max_concurrency=2, max_retries=1)
@@ -196,7 +217,7 @@ class TestStreamChat:
         async def _create_side_effect(**kwargs):
             nonlocal call_count
             call_count += 1
-            return _gen()
+            return _fake_stream(_gen())
 
         inner_mock.chat.completions.create = _create_side_effect
 
@@ -232,6 +253,20 @@ class TestStreamChat:
                 received.append(ch)
 
         assert len(received) == 2
+
+    async def test_early_exit_closes_stream_and_releases_semaphore(self, inner_mock):
+        """Breaking out early under aclosing() must close the HTTP stream and free the concurrency slot."""
+        stream = _fake_stream([_chunk("a"), _chunk("b"), _chunk("", finish_reason="stop")])
+        inner_mock.chat.completions.create = AsyncMock(return_value=stream)
+        with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI", return_value=inner_mock):
+            client = AsyncAzureOpenAIClient(max_concurrency=1)
+
+        async with contextlib.aclosing(client.stream_chat("gpt-4.1", [{"role": "user", "content": "hi"}])) as chunks:
+            async for _ in chunks:
+                break
+
+        assert stream.closed is True
+        assert not client._semaphore.locked()
 
 
 # ---------------------------------------------------------------------------
@@ -349,7 +384,7 @@ class TestAdapterAstream:
         choice.message.refusal = None
         parse_result.choices = [choice]
         parse_result.usage = None
-        inner_mock.beta.chat.completions.parse = AsyncMock(return_value=parse_result)
+        inner_mock.chat.completions.parse = AsyncMock(return_value=parse_result)
 
         received = []
         async for gen_chunk in adapter._astream([HumanMessage("answer")], response_format=Answer):
