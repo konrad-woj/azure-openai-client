@@ -111,7 +111,7 @@ def _make_content_filter_bad_request() -> BadRequestError:
 def inner_mock() -> MagicMock:
     m = MagicMock()
     m.chat.completions.create = AsyncMock(return_value=_make_completion())
-    m.beta.chat.completions.parse = AsyncMock(return_value=_make_parse_result())
+    m.chat.completions.parse = AsyncMock(return_value=_make_parse_result())
     return m
 
 
@@ -228,7 +228,7 @@ class TestAdapterInLangGraph:
             label: str
             score: float
 
-        inner_mock.beta.chat.completions.parse.return_value = _make_parse_result(
+        inner_mock.chat.completions.parse.return_value = _make_parse_result(
             parsed=Sentiment(label="positive", score=0.9)
         )
 
@@ -246,7 +246,7 @@ class TestAdapterInLangGraph:
         parse_result = _make_parse_result(parsed=Sentiment(label="positive"))
         parse_result.usage = MagicMock(prompt_tokens=20, completion_tokens=4, total_tokens=24)
         parse_result.usage.prompt_tokens_details.cached_tokens = 8
-        inner_mock.beta.chat.completions.parse.return_value = parse_result
+        inner_mock.chat.completions.parse.return_value = parse_result
 
         result = await adapter._agenerate([HumanMessage("Great product!")], response_format=Sentiment)
 
@@ -267,7 +267,7 @@ class TestAdapterInLangGraph:
         parse_result.usage = MagicMock(prompt_tokens=100, completion_tokens=220, total_tokens=320)
         parse_result.usage.prompt_tokens_details.cached_tokens = None
         parse_result.usage.completion_tokens_details.reasoning_tokens = 200
-        inner_mock.beta.chat.completions.parse.return_value = parse_result
+        inner_mock.chat.completions.parse.return_value = parse_result
 
         result = await adapter._agenerate([HumanMessage("Great product!")], response_format=Sentiment)
 
@@ -275,13 +275,25 @@ class TestAdapterInLangGraph:
         assert "input_token_details" not in ai_message.usage_metadata
         assert ai_message.usage_metadata["output_token_details"]["reasoning"] == 200
 
+    async def test_structured_output_usage_metadata_none_when_usage_missing(self, adapter, inner_mock):
+        class Sentiment(BaseModel):
+            label: str
+
+        parse_result = _make_parse_result(parsed=Sentiment(label="positive"))
+        parse_result.usage = None
+        inner_mock.chat.completions.parse.return_value = parse_result
+
+        result = await adapter._agenerate([HumanMessage("Great product!")], response_format=Sentiment)
+
+        assert result.generations[0].message.usage_metadata is None
+
     async def test_structured_output_with_bound_include_usage_kwarg_does_not_raise(self, adapter, inner_mock):
         """A caller-bound 'include_usage' kwarg must not collide with the internal include_usage=True call."""
 
         class Sentiment(BaseModel):
             label: str
 
-        inner_mock.beta.chat.completions.parse.return_value = _make_parse_result(parsed=Sentiment(label="positive"))
+        inner_mock.chat.completions.parse.return_value = _make_parse_result(parsed=Sentiment(label="positive"))
 
         bound = adapter.bind(include_usage=True)
         result = await bound.with_structured_output(Sentiment).ainvoke([HumanMessage("Great product!")])
@@ -338,7 +350,7 @@ class TestAdapterInLangGraph:
         class Answer(BaseModel):
             value: int
 
-        inner_mock.beta.chat.completions.parse.return_value = _make_parse_result(finish_reason="length")
+        inner_mock.chat.completions.parse.return_value = _make_parse_result(finish_reason="length")
 
         with pytest.raises(MaxTokensExceededError):
             await adapter.with_structured_output(Answer).ainvoke([HumanMessage("write a book")])
@@ -349,7 +361,7 @@ class TestAdapterInLangGraph:
         class Answer(BaseModel):
             value: int
 
-        inner_mock.beta.chat.completions.parse.return_value = _make_parse_result(refusal="I cannot help with that")
+        inner_mock.chat.completions.parse.return_value = _make_parse_result(refusal="I cannot help with that")
 
         with pytest.raises(ModelRefusalError) as exc_info:
             await adapter.with_structured_output(Answer).ainvoke([HumanMessage("bad request")])
@@ -391,7 +403,7 @@ class TestAdapterInLangGraph:
 
         inner = MagicMock()
         inner.chat.completions.create = tracked_create
-        inner.beta.chat.completions.parse = AsyncMock()
+        inner.chat.completions.parse = AsyncMock()
 
         with patch("azure_openai_client.async_openai_client.AsyncAzureOpenAI", return_value=inner):
             client = AsyncAzureOpenAIClient(max_concurrency=2, max_retries=1)

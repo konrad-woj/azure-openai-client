@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, cast
@@ -42,15 +43,14 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.ai import InputTokenDetails, OutputTokenDetails, UsageMetadata
 from langchain_core.messages.tool import ToolCallChunk
+from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from langchain_core.runnables import RunnableLambda, RunnableParallel, RunnablePassthrough
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from openai.types.chat import ChatCompletion
 from openai.types.completion_usage import CompletionUsage
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import ConfigDict, Field
-
-# ---------------------------------------------------------------------------
-# Message conversion helpers
-# ---------------------------------------------------------------------------
 
 
 def _lc_messages_to_openai(messages: list[BaseMessage]) -> list[dict[str, Any]]:
@@ -62,40 +62,42 @@ def _lc_messages_to_openai(messages: list[BaseMessage]) -> list[dict[str, Any]]:
     both are passed through unchanged since the OpenAI API accepts either form.
     """
     result: list[dict[str, Any]] = []
-    for m in messages:
-        if isinstance(m, SystemMessage):
-            result.append({"role": "system", "content": m.content})
-        elif isinstance(m, HumanMessage):
-            result.append({"role": "user", "content": m.content})
-        elif isinstance(m, AIMessage):
-            msg: dict[str, Any] = {"role": "assistant", "content": m.content or ""}
-            if m.tool_calls:
+    for message in messages:
+        if isinstance(message, SystemMessage):
+            result.append({"role": "system", "content": message.content})
+        elif isinstance(message, HumanMessage):
+            result.append({"role": "user", "content": message.content})
+        elif isinstance(message, AIMessage):
+            assistant_message: dict[str, Any] = {
+                "role": "assistant",
+                "content": message.content if message.content is not None else "",
+            }
+            if message.tool_calls:
                 # OpenAI requires content=null when tool_calls are present.
-                msg["content"] = None
-                msg["tool_calls"] = [
+                assistant_message["content"] = None
+                assistant_message["tool_calls"] = [
                     {
-                        "id": tc["id"],
+                        "id": tool_call["id"],
                         "type": "function",
                         "function": {
-                            "name": tc["name"],
-                            "arguments": json.dumps(tc["args"]),
+                            "name": tool_call["name"],
+                            "arguments": json.dumps(tool_call["args"]),
                         },
                     }
-                    for tc in m.tool_calls
+                    for tool_call in message.tool_calls
                 ]
-            result.append(msg)
-        elif isinstance(m, ToolMessage):
-            # ToolMessage carries the result of a tool call back to the model.
+            result.append(assistant_message)
+        elif isinstance(message, ToolMessage):
             # OpenAI requires string content; coerce structured tool output (list/dict) and None.
-            if isinstance(m.content, (list, dict)):
-                content = json.dumps(m.content)
+            if isinstance(message.content, (list, dict)):
+                content = json.dumps(message.content)
             else:
-                content = m.content or ""
-            result.append({"role": "tool", "tool_call_id": m.tool_call_id, "content": content})
-        elif isinstance(m, ChatMessage):
-            result.append({"role": m.role, "content": m.content})
+                content = message.content or ""
+            result.append({"role": "tool", "tool_call_id": message.tool_call_id, "content": content})
+        elif isinstance(message, ChatMessage):
+            result.append({"role": message.role, "content": message.content})
         else:
-            raise ValueError(f"Unsupported LangChain message type: {type(m).__name__!r}")
+            raise ValueError(f"Unsupported LangChain message type: {type(message).__name__!r}")
     return result
 
 
@@ -130,41 +132,40 @@ def _openai_response_to_chat_result(response: ChatCompletion) -> ChatResult:
     LangGraph's ToolNode, LangSmith tracing, and token-cost callbacks all work.
     """
     choice = response.choices[0]
-    msg = choice.message
+    response_message = choice.message
 
     tool_calls: list[dict[str, Any]] = []
     invalid_tool_calls: list[dict[str, Any]] = []
-    if msg.tool_calls:
-        for tc in msg.tool_calls:
-            if tc.type != "function":
-                continue
-            try:
-                tool_calls.append(
-                    {
-                        "id": tc.id,
-                        "name": tc.function.name,
-                        "args": json.loads(tc.function.arguments),
-                        "type": "tool_call",
-                    }
-                )
-            except json.JSONDecodeError as exc:
-                # Malformed arguments — surface via invalid_tool_calls so the
-                # graph can handle them rather than crashing silently.
-                invalid_tool_calls.append(
-                    {
-                        "id": tc.id,
-                        "name": tc.function.name,
-                        "args": tc.function.arguments,
-                        "error": str(exc),
-                        "type": "invalid_tool_call",
-                    }
-                )
+    for tool_call in response_message.tool_calls or []:
+        if tool_call.type != "function":
+            continue
+        try:
+            tool_calls.append(
+                {
+                    "id": tool_call.id,
+                    "name": tool_call.function.name,
+                    "args": json.loads(tool_call.function.arguments),
+                    "type": "tool_call",
+                }
+            )
+        except json.JSONDecodeError as exc:
+            # Malformed arguments — surface via invalid_tool_calls so the
+            # graph can handle them rather than crashing silently.
+            invalid_tool_calls.append(
+                {
+                    "id": tool_call.id,
+                    "name": tool_call.function.name,
+                    "args": tool_call.function.arguments,
+                    "error": str(exc),
+                    "type": "invalid_tool_call",
+                }
+            )
 
     usage_metadata = _usage_to_metadata(response.usage)
 
     ai_message = AIMessage(
         id=response.id,
-        content=msg.content or "",
+        content=response_message.content or "",
         tool_calls=tool_calls,
         invalid_tool_calls=invalid_tool_calls,
         usage_metadata=usage_metadata,
@@ -175,11 +176,6 @@ def _openai_response_to_chat_result(response: ChatCompletion) -> ChatResult:
         },
     )
     return ChatResult(generations=[ChatGeneration(message=ai_message)])
-
-
-# ---------------------------------------------------------------------------
-# Adapter
-# ---------------------------------------------------------------------------
 
 
 class AzureOpenAILangChainAdapter(BaseChatModel):
@@ -202,10 +198,6 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
     client: Any = Field(exclude=True)
     deployment: str
     model_name: str = ""
-
-    # ------------------------------------------------------------------
-    # Core generation methods
-    # ------------------------------------------------------------------
 
     def _generate(
         self,
@@ -295,12 +287,12 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
             result = await self._agenerate(
                 messages, stop=stop, run_manager=run_manager, response_format=response_format, **kwargs
             )
-            msg = cast(AIMessage, result.generations[0].message)
+            structured_message = cast(AIMessage, result.generations[0].message)
             yield ChatGenerationChunk(
                 message=AIMessageChunk(
-                    content=msg.content or "",
-                    additional_kwargs=msg.additional_kwargs,
-                    usage_metadata=msg.usage_metadata,
+                    content=structured_message.content or "",
+                    additional_kwargs=structured_message.additional_kwargs,
+                    usage_metadata=structured_message.usage_metadata,
                 )
             )
             return
@@ -308,41 +300,41 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
         if response_format is not None:
             kwargs["response_format"] = response_format
 
-        async for chunk in self.client.stream_chat(self.deployment, openai_messages, **kwargs):
-            # The final chunk of a stream_options={"include_usage": True} stream carries usage
-            # with an empty choices list — surface it instead of dropping it on the floor.
-            usage_metadata = _usage_to_metadata(chunk.usage) if chunk.usage else None
-            if not chunk.choices and usage_metadata is None:
-                continue
+        # aclosing releases the client's semaphore slot promptly if LangChain stops consuming early.
+        async with contextlib.aclosing(
+            self.client.stream_chat(self.deployment, openai_messages, **kwargs)
+        ) as completion_chunks:
+            async for completion_chunk in completion_chunks:
+                # The final chunk of a stream_options={"include_usage": True} stream carries usage
+                # with an empty choices list — surface it instead of dropping it on the floor.
+                usage_metadata = _usage_to_metadata(completion_chunk.usage) if completion_chunk.usage else None
+                if not completion_chunk.choices and usage_metadata is None:
+                    continue
 
-            delta = chunk.choices[0].delta if chunk.choices else None
-            content = (delta.content or "") if delta else ""
+                delta = completion_chunk.choices[0].delta if completion_chunk.choices else None
+                content = (delta.content or "") if delta else ""
 
-            tool_call_chunks: list[ToolCallChunk] = []
-            if delta and delta.tool_calls:
-                for tc in delta.tool_calls:
+                tool_call_chunks: list[ToolCallChunk] = []
+                for tool_call_delta in (delta.tool_calls if delta else None) or []:
+                    function_delta = tool_call_delta.function
                     tool_call_chunks.append(
                         {
-                            "index": tc.index,
-                            "id": getattr(tc, "id", None),
-                            "name": getattr(tc.function, "name", None) if tc.function else None,
-                            "args": (getattr(tc.function, "arguments", "") or "") if tc.function else "",
+                            "index": tool_call_delta.index,
+                            "id": getattr(tool_call_delta, "id", None),
+                            "name": getattr(function_delta, "name", None) if function_delta else None,
+                            "args": (getattr(function_delta, "arguments", "") or "") if function_delta else "",
                             "type": "tool_call_chunk",
                         }
                     )
 
-            gen_chunk = ChatGenerationChunk(
-                message=AIMessageChunk(
-                    content=content, tool_call_chunks=tool_call_chunks, usage_metadata=usage_metadata
+                generation_chunk = ChatGenerationChunk(
+                    message=AIMessageChunk(
+                        content=content, tool_call_chunks=tool_call_chunks, usage_metadata=usage_metadata
+                    )
                 )
-            )
-            if run_manager:
-                await run_manager.on_llm_new_token(content, chunk=gen_chunk)
-            yield gen_chunk
-
-    # ------------------------------------------------------------------
-    # Tool calling
-    # ------------------------------------------------------------------
+                if run_manager:
+                    await run_manager.on_llm_new_token(content, chunk=generation_chunk)
+                yield generation_chunk
 
     def bind_tools(
         self,
@@ -357,17 +349,11 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
         name string (converted to {"type": "function", "function": {"name": ...}}),
         or a raw OpenAI tool-choice dict.
         """
-        from langchain_core.utils.function_calling import convert_to_openai_tool
-
-        openai_tools = [convert_to_openai_tool(t) for t in tools]
+        openai_tools = [convert_to_openai_tool(tool) for tool in tools]
         bound: dict[str, Any] = {"tools": openai_tools}
         if tool_choice is not None:
             bound["tool_choice"] = _normalise_tool_choice(tool_choice)
         return self.bind(**bound, **kwargs)
-
-    # ------------------------------------------------------------------
-    # Structured output
-    # ------------------------------------------------------------------
 
     def with_structured_output(
         self,
@@ -382,37 +368,27 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
         means MaxTokensExceededError, ModelRefusalError, and ContentFilterError
         are raised with full detail rather than being swallowed.
 
-        For dict schemas (raw JSON Schema) the model is asked for json_object
-        output and the content is parsed with JsonOutputParser.
+        For dict schemas, the dict is forwarded as the OpenAI ``response_format``
+        parameter unchanged (e.g. ``{"type": "json_object"}`` or
+        ``{"type": "json_schema", "json_schema": {...}}``) and the content is parsed
+        with JsonOutputParser. Callers must pass a valid OpenAI response_format dict.
 
         Args:
-            schema: Pydantic model class or a JSON Schema dict.
+            schema: Pydantic model class or an OpenAI response_format dict.
             include_raw: When True, returns {"raw": AIMessage, "parsed": T}.
         """
-        from langchain_core.output_parsers import JsonOutputParser
-        from langchain_core.runnables import RunnableLambda
-
+        llm = self.bind(response_format=schema)
         if isinstance(schema, type) and issubclass(schema, PydanticBaseModel):
-            llm = self.bind(response_format=schema)
             # _agenerate stores the parsed instance in additional_kwargs["parsed"].
-            output_parser = RunnableLambda(lambda msg: cast(AIMessage, msg).additional_kwargs["parsed"])
+            output_parser = RunnableLambda(lambda message: cast(AIMessage, message).additional_kwargs["parsed"])
         else:
-            # Pass the dict schema through as response_format; parse content.
-            llm = self.bind(response_format=schema)
             output_parser = JsonOutputParser()
 
-        chain = llm | output_parser
-
         if include_raw:
-            from langchain_core.runnables import RunnableParallel, RunnablePassthrough
-
+            # Run llm once; fan out to raw (passthrough) and parsed (output_parser).
             return llm | RunnableParallel(raw=RunnablePassthrough(), parsed=output_parser)
 
-        return chain
-
-    # ------------------------------------------------------------------
-    # LangSmith / tracing metadata
-    # ------------------------------------------------------------------
+        return llm | output_parser
 
     @property
     def _llm_type(self) -> str:
@@ -421,11 +397,6 @@ class AzureOpenAILangChainAdapter(BaseChatModel):
     @property
     def _identifying_params(self) -> dict[str, Any]:
         return {"deployment": self.deployment, "model_name": self.model_name}
-
-
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
 
 
 def _normalise_tool_choice(tool_choice: str | dict[str, Any]) -> str | dict[str, Any]:

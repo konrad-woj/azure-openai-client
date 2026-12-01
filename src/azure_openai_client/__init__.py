@@ -21,5 +21,5 @@ try:
     from azure_openai_client.langchain_adapter import AzureOpenAILangChainAdapter
 
     __all__ += ["AzureOpenAILangChainAdapter"]
-except ImportError:
+except ModuleNotFoundError:
     pass

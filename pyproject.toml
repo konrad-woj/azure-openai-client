@@ -1,6 +1,6 @@
 [project]
 name = "azure-openai-client"
-version = "0.1.2"
+version = "0.2.0"
 description = "LLM client with extensive error handling and retry logic for robust interactions with Azure OpenAI services."
 readme = "README.md"
 requires-python = ">=3.13"

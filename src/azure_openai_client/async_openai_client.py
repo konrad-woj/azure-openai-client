@@ -27,22 +27,29 @@ Usage (context manager — recommended for services):
     async with AsyncAzureOpenAIClient() as client:
         result = await client.chat(deployment="gpt-4.1", messages=[...])
 
-Configuration (environment variables):
-    AZURE_OPENAI_ENDPOINT      — Azure OpenAI or Foundry Serverless endpoint URL (required)
+Usage (Microsoft Foundry / Azure OpenAI v1 API, explicit configuration):
+    client = AsyncAzureOpenAIClient(
+        azure_endpoint="https://my-resource.services.ai.azure.com/openai/v1/",
+        api_key="...",
+    )
+
+Configuration (constructor arguments take precedence over environment variables):
+    AZURE_OPENAI_ENDPOINT      — endpoint URL (required), see "Endpoint kinds" below
     AZURE_OPENAI_API_KEY      — API key / inference key (required, unless using AAD)
-    AZURE_OPENAI_API_VERSION  — API version, e.g. "2025-01-01-preview" (Azure OpenAI only)
+    AZURE_OPENAI_API_VERSION  — API version, e.g. "2025-01-01-preview" (classic endpoints only)
     DOMAIN_SYSTEM_PROMPT      — System prompt prepended to every request (optional)
-    AZURE_USE_AAD             — Set to "true" to use Entra ID token auth (Azure OpenAI only, optional)
+    AZURE_USE_AAD             — Set to "true" to use Entra ID token auth (optional)
 
     Deprecated fallbacks (used when the AZURE_OPENAI_* variables above are unset):
     AZURE_ENDPOINT         — legacy alias for AZURE_OPENAI_ENDPOINT
     OPENAI_API_KEY         — legacy alias for AZURE_OPENAI_API_KEY
     OPENAI_API_VERSION     — legacy alias for AZURE_OPENAI_API_VERSION
 
-Foundry Serverless auto-detection:
-    When the endpoint's host ends with ".models.ai.azure.com" or ".inference.ai.azure.com"
-    the client automatically switches to AsyncOpenAI with Bearer auth and no api_version.
-    parse() is not supported on Foundry Serverless endpoints.
+Endpoint kinds (detected from the endpoint URL):
+    Classic Azure OpenAI ("https://<res>.openai.azure.com/") uses AsyncAzureOpenAI and requires api_version.
+    v1 API / Microsoft Foundry (path ends with "/openai/v1") uses AsyncOpenAI and ignores api_version.
+    Legacy Foundry Serverless (host ends with ".models.ai.azure.com" or ".inference.ai.azure.com")
+    uses AsyncOpenAI with key auth only; parse() is not supported there.
 """
 
 from __future__ import annotations
@@ -84,6 +91,11 @@ T = TypeVar("T", bound=BaseModel)
 
 log = get_logger(__name__)
 
+_LEGACY_SERVERLESS_HOST_SUFFIXES = (".models.ai.azure.com", ".inference.ai.azure.com")
+_V1_PATH_SUFFIX = "/openai/v1"
+_CLASSIC_AAD_SCOPE = "https://cognitiveservices.azure.com/.default"
+_V1_AAD_SCOPE = "https://ai.azure.com/.default"
+
 
 class AsyncAzureOpenAIClient:
     """Async client for Azure OpenAI.
@@ -111,6 +123,9 @@ class AsyncAzureOpenAIClient:
         frequency_penalty_increment: float = 0.3,
         max_frequency_penalty: float = 1.0,
         domain_system_prompt: str | None = None,
+        azure_endpoint: str | None = None,
+        api_key: str | None = None,
+        api_version: str | None = None,
     ) -> None:
         """
         Init the client with concurrency and retry settings.
@@ -132,6 +147,13 @@ class AsyncAzureOpenAIClient:
             max_frequency_penalty: Upper bound for frequency_penalty when retrying after max_tokens truncation.
             domain_system_prompt: System prompt prepended to every request that lacks one. When omitted,
                 falls back to the DOMAIN_SYSTEM_PROMPT environment variable.
+            azure_endpoint: Endpoint URL; its shape selects classic, v1 (Foundry) or legacy serverless mode.
+                When omitted, falls back to AZURE_OPENAI_ENDPOINT.
+            api_key: API key. When omitted, falls back to AZURE_OPENAI_API_KEY.
+            api_version: API version for classic endpoints. When omitted, falls back to AZURE_OPENAI_API_VERSION.
+
+        Raises:
+            ValueError: No endpoint is configured, or a classic endpoint has no api_version.
         """
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._max_retries = max_retries
@@ -145,59 +167,77 @@ class AsyncAzureOpenAIClient:
         self._domain_system_prompt: str = (
             domain_system_prompt if domain_system_prompt is not None else os.environ.get("DOMAIN_SYSTEM_PROMPT", "")
         )
-        self._client, self._is_foundry, self._credential = self._build_client(timeout)
+        # TODO: remove the AZURE_ENDPOINT / OPENAI_API_KEY / OPENAI_API_VERSION fallbacks once all dependents migrate.
+        self._client, self._is_legacy_serverless, self._credential = self._build_client(
+            endpoint=azure_endpoint or os.environ.get("AZURE_OPENAI_ENDPOINT") or os.environ.get("AZURE_ENDPOINT", ""),
+            api_key=api_key or os.environ.get("AZURE_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY", ""),
+            api_version=api_version
+            or os.environ.get("AZURE_OPENAI_API_VERSION")
+            or os.environ.get("OPENAI_API_VERSION", ""),
+            use_aad=os.environ.get("AZURE_USE_AAD", "").lower() == "true",
+            timeout=timeout,
+        )
 
     @staticmethod
     def _build_client(
+        *,
+        endpoint: str,
+        api_key: str,
+        api_version: str,
+        use_aad: bool,
         timeout: float,
     ) -> tuple[AsyncAzureOpenAI | AsyncOpenAI, bool, DefaultAzureCredential | None]:
-        """Construct the underlying OpenAI HTTP client based on the configured endpoint.
+        """Construct the underlying OpenAI HTTP client for the endpoint kind.
 
-        Returns a (client, is_foundry, credential) tuple where is_foundry is True when the
-        endpoint is a Foundry Serverless URL and AsyncOpenAI is used instead of
-        AsyncAzureOpenAI, and credential is the AAD credential to close alongside the client
-        (None unless AAD auth is in use).
+        Returns a (client, is_legacy_serverless, credential) tuple; credential is the AAD
+        credential to close alongside the client (None unless AAD auth is in use).
         """
-        # TODO: remove the legacy fallbacks once all dependents are migrated.
-        endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT") or os.environ.get("AZURE_ENDPOINT", "")
-        api_key = os.environ.get("AZURE_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
-        api_version = os.environ.get("AZURE_OPENAI_API_VERSION") or os.environ.get("OPENAI_API_VERSION", "")
+        if not endpoint:
+            raise ValueError("No endpoint configured: pass azure_endpoint= or set AZURE_OPENAI_ENDPOINT.")
+        normalized_endpoint = endpoint.rstrip("/")
 
-        if endpoint.rstrip("/").endswith((".models.ai.azure.com", ".inference.ai.azure.com")):
-            base_url = endpoint.rstrip("/") + "/v1"
-            return AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=timeout), True, None
+        if normalized_endpoint.endswith(_LEGACY_SERVERLESS_HOST_SUFFIXES):
+            client = AsyncOpenAI(base_url=normalized_endpoint + "/v1", api_key=api_key, max_retries=0, timeout=timeout)
+            return client, True, None
 
-        if os.environ.get("AZURE_USE_AAD", "").lower() == "true":
+        is_v1 = normalized_endpoint.endswith(_V1_PATH_SUFFIX)
+        if not is_v1 and not api_version:
+            raise ValueError(
+                "No api_version configured for a classic Azure OpenAI endpoint: pass api_version= or set "
+                f"AZURE_OPENAI_API_VERSION, or use the v1 API by ending the endpoint with '{_V1_PATH_SUFFIX}/'."
+            )
+
+        credential: DefaultAzureCredential | None = None
+        token_provider = None
+        if use_aad:
             from azure.identity.aio import (  # type: ignore[import-untyped]
                 DefaultAzureCredential,
                 get_bearer_token_provider,
             )
 
             credential = DefaultAzureCredential()
-            token_provider = get_bearer_token_provider(credential, "https://cognitiveservices.azure.com/.default")
-            return (
-                AsyncAzureOpenAI(
-                    azure_endpoint=endpoint,
-                    azure_ad_token_provider=token_provider,
-                    api_version=api_version,
-                    max_retries=0,
-                    timeout=timeout,
-                ),
-                False,
-                credential,
-            )
+            token_provider = get_bearer_token_provider(credential, _V1_AAD_SCOPE if is_v1 else _CLASSIC_AAD_SCOPE)
 
-        return (
-            AsyncAzureOpenAI(
-                azure_endpoint=endpoint,
-                api_key=api_key,
-                api_version=api_version,
+        if is_v1:
+            client = AsyncOpenAI(
+                base_url=normalized_endpoint + "/",
+                api_key=token_provider or api_key,  # AsyncOpenAI refreshes tokens when given an async provider
                 max_retries=0,
                 timeout=timeout,
-            ),
-            False,
-            None,
+            )
+            return client, False, credential
+
+        auth_kwargs: dict[str, Any] = (
+            {"azure_ad_token_provider": token_provider} if token_provider else {"api_key": api_key}
         )
+        client = AsyncAzureOpenAI(
+            azure_endpoint=endpoint,
+            api_version=api_version,
+            max_retries=0,
+            timeout=timeout,
+            **auth_kwargs,
+        )
+        return client, False, credential
 
     def _prepend_domain_system_prompt(
         self,
@@ -269,6 +309,14 @@ class AsyncAzureOpenAIClient:
         Transient errors on the initial connection are retried using the same
         policy as :meth:`chat`; errors that occur mid-stream propagate immediately.
 
+        If you may stop iterating early, wrap the call in ``contextlib.aclosing`` so the
+        HTTP response and semaphore slot are released immediately rather than at garbage
+        collection::
+
+            async with contextlib.aclosing(client.stream_chat(deployment, messages)) as stream:
+                async for chunk in stream:
+                    ...
+
         Unlike :meth:`chat`, there is no max-tokens temperature retry — the caller
         has already started consuming tokens, so restarting would produce
         duplicates. :exc:`MaxTokensExceededError` and :exc:`ContentFilterError`
@@ -301,12 +349,11 @@ class AsyncAzureOpenAIClient:
                 **kwargs,
             )
             finish_reason: str | None = None
-            async for chunk in stream:
-                if chunk.choices:
-                    fr = chunk.choices[0].finish_reason
-                    if fr:
-                        finish_reason = fr
-                yield chunk
+            async with stream:
+                async for chunk in stream:
+                    if chunk.choices and chunk.choices[0].finish_reason:
+                        finish_reason = chunk.choices[0].finish_reason
+                    yield chunk
 
         if finish_reason == "content_filter":
             log.warning("content_filter_blocked", deployment=deployment)
@@ -388,17 +435,18 @@ class AsyncAzureOpenAIClient:
             when ``include_usage`` is True.
 
         Raises:
-            NotImplementedError: Called against a Foundry Serverless endpoint (use chat() instead).
+            NotImplementedError: Called against a legacy Foundry Serverless endpoint (use chat() instead).
             MalformedResponseError: Azure returned a non-JSON response (e.g. HTML error page).
             ContentFilterError: Azure content filter blocked the response.
             MaxTokensExceededError: Output was truncated (finish_reason='length').
             ModelRefusalError: Model refused to produce a structured response.
             ValueError: Unexpected finish_reason returned by the API.
         """
-        if self._is_foundry:
+        if self._is_legacy_serverless:
             raise NotImplementedError(
-                "parse() is not supported on Foundry Serverless endpoints. "
-                "Use chat() with response_format={'type': 'json_object'} and parse the content manually."
+                "parse() is not supported on legacy Foundry Serverless endpoints. Use a v1 endpoint "
+                "(https://<resource>.services.ai.azure.com/openai/v1/) or chat() with "
+                "response_format={'type': 'json_object'} and parse the content manually."
             )
         messages = self._prepend_domain_system_prompt(messages)
         current_temperature: float | None = kwargs.get("temperature")
@@ -406,7 +454,7 @@ class AsyncAzureOpenAIClient:
         for attempt in range(self._max_tokens_retries + 1):
             async with self._semaphore:
                 chat = await self._with_retry(
-                    self._validated_call(self._client.beta.chat.completions.parse),
+                    self._validated_call(self._client.chat.completions.parse),
                     model=deployment,
                     messages=messages,
                     response_format=response_format,
@@ -759,7 +807,7 @@ class AsyncAzureOpenAIClient:
         """Respect Retry-After header when present; fall back to exponential backoff."""
         retry_after: float | None = None
         with contextlib.suppress(AttributeError, TypeError, ValueError):
-            raw = e.response.headers.get("retry-after") or e.response.headers.get("x-ratelimit-reset-requests")
+            raw = e.response.headers.get("retry-after")
             if raw is not None:
                 retry_after = float(raw)
         backoff = self._backoff_delay(attempt)
